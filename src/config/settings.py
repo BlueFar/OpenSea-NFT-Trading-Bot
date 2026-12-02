@@ -142,6 +142,30 @@ class StrategyBConfig(BaseModel):
     lowest_gap_pct: float = Field(25.0, ge=0)   # Never below this; after a sale it steps back up by step_pct
 
 
+class StrategyCConfig(BaseModel):
+    """
+    Buy List 2: a third set of virtual offers, judged on the same market data, on its own list of collections.
+    Only items worth min..max dollars, collections picked by track record, the spread measured against what
+    items really sold for, up to max_items at a time on fast sellers, and stricter counting of buys and sales.
+    """
+    enabled: bool = False
+    min_item_usd: float = Field(25.0, ge=0)            # Our offer must be worth at least this many dollars...
+    min_item_usd_ethereum: float = Field(50.0, ge=0)   # ...or this many on Ethereum, where gas is dearer...
+    max_item_usd: float = Field(500.0, gt=0)           # ...and never more than this
+    max_items: int = Field(3, ge=1)                    # Items held at once per collection, once it sells fast
+    fast_sale_days: float = Field(3.0, gt=0)           # A profitable sale this soon after buying opens one more slot
+    max_collections: int = Field(30, ge=1)             # Buy List 2 holds at most this many collections
+    trial_days: float = Field(14.0, gt=0)              # A new candidate stays if it makes a profitable round in this long
+    idle_days: float = Field(21.0, gt=0)               # No buy for this long: it leaves
+    floor_drop_pct: float = Field(30.0, gt=0)          # Floor this far under its 7-day high: it leaves
+    losing_rounds: int = Field(2, ge=1)                # This many losing rounds in a row: it leaves
+    rejoin_after_days: float = Field(14.0, ge=0)       # A collection that left can come back as a trial after this
+    sale_window_days: float = Field(7.0, gt=0)         # The spread is measured against sales in this many days...
+    min_sales_for_price: int = Field(3, ge=1)          # ...once there are this many (else the floor alone)
+    real_sale_min_pct: float = Field(70.0, ge=0)       # Sales under this % of the floor are accepted offers, not
+                                                       # what a listing sells for, so they are left out
+
+
 class ExitConfig(BaseModel):
     """How a bought item is sold when it doesn't sell at the normal price. Fully automatic: nothing asks the owner."""
     lower_after_days: float = Field(3.0, ge=0)        # Unsold this long (in profit): lower the listing every day...
@@ -171,6 +195,7 @@ class SimulationConfig(BaseModel):
     outbid_step_pct: float = Field(0.1, gt=0)            # Beat the best offer by this much (then rounded up)
     repeat: bool = True                                  # After selling, place a new offer
     strategy_b: StrategyBConfig = Field(default_factory=StrategyBConfig)
+    strategy_c: StrategyCConfig = Field(default_factory=StrategyCConfig)
     candidate_grace_hours: float = Field(24.0, ge=0)     # A candidate that stops passing keeps its offer this long
     exit: ExitConfig = Field(default_factory=ExitConfig)
 

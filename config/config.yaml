@@ -150,6 +150,22 @@ simulation:
     step_pct: 5.0                   # Lower the limit by this many points at a time...
     every_hours: 24.0               # ...after this long held at the limit with no fill
     lowest_gap_pct: 25.0            # Never below this. After a sale it steps back up by step_pct.
+  strategy_c:                       # Buy List 2: a third set of virtual offers on its own list of collections
+    enabled: true                   # Off: Buy List 2 stops; A and B carry on as before
+    min_item_usd: 25                # Only items whose offer is worth at least this many dollars...
+    min_item_usd_ethereum: 50       # ...or this many on Ethereum, where gas is dearer...
+    max_item_usd: 500               # ...and never more than this
+    max_items: 3                    # Up to this many items at once on a collection: 1, plus 1 per profitable
+    fast_sale_days: 3               # sale within this many days of buying
+    max_collections: 30             # Buy List 2 holds at most this many collections
+    trial_days: 14                  # A new candidate stays if it makes a profitable round in this long
+    idle_days: 21                   # No buy for this long: it leaves
+    floor_drop_pct: 30              # Floor this far under its 7-day high: it leaves
+    losing_rounds: 2                # This many losing rounds in a row: it leaves
+    rejoin_after_days: 14           # One that left can come back on trial after this (not one you removed)
+    sale_window_days: 7             # The spread is measured against real sales in this many days (median)...
+    min_sales_for_price: 3          # ...once there are this many, else the floor
+    real_sale_min_pct: 70           # Sales under this % of the floor are accepted offers: left out
 
 # $50–$500 page and Buy List. The Buy List is what the trading bot (not built yet) will trade: only rows that
 # are switched on, and only while "Pause all" is off. Nothing here places an order.

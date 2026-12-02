@@ -19,12 +19,15 @@ sales for each collection, then:
 Two strategies run side by side on the same market data (one set of OpenSea calls): A keeps the fixed
 min_profit_gap_pct limit; B starts there and lowers its limit step by step while it sits capped without a fill.
 Collections where we were outbid in the last day are checked more often, quiet ones less often.
+
+Strategy C (Buy List 2, see strategy_c.py) runs beside them on its own list of collections, with its own records.
+It reuses the same market reads where it watches the same collections, and an error in it never stops A or B.
 """
 import json
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from ..config.chains import currency_groups, gas_estimate, same_currency
 from ..metrics.floor_sales import _wash_keys
@@ -32,7 +35,10 @@ from ..models.collection import SaleEvent
 from ..providers.opensea.client import OpenSeaNetworkError
 from ..trade_model.calculator import extract_fees_from_collection
 from ..utils.logging import setup_logger
-from .store import ACTIVE_STATUSES, EXIT_FIELDS, MAX_CHECK_GAP_SECONDS, SimStore
+from ..utils.prices import STABLECOINS, PriceBook, canonical, prices_from_payment_tokens
+from .store import ACTIVE_STATUSES, EXIT_FIELDS, MAX_CHECK_GAP_SECONDS, SALE_KINDS, SimStore
+from .strategy_c import (REMOVED_BY_YOU, STATE_LEFT, STATE_PROVEN, STATE_TRIAL, CListStore, allowed_items, collection_of, in_range,
+                         lane_key, lane_no, min_item_usd, reference_price, same_coin)
 
 logger = setup_logger("simulation")
 
@@ -353,7 +359,7 @@ class MarketView:
 
 @dataclass
 class Book:
-    """One strategy's positions: A (fixed limit, the main results) or B (stepped-down limit)."""
+    """One strategy's positions: A (fixed limit, the main results), B (stepped-down limit) or C (Buy List 2)."""
     strategy: str
     store: SimStore
 
@@ -365,6 +371,26 @@ class PaperTrader:
         self.config = config
         self.store = sim_store or SimStore(config.general.state_db_path)
         self.store_b = SimStore(self.store.db_path, strategy="B")
+        self._store_c: Optional[SimStore] = None
+        self._clist: Optional[CListStore] = None
+        self._rates: Dict[str, Tuple[float, float]] = {}  # coin -> (dollars, when), from OpenSea's collection data
+        self._price_book: Optional[PriceBook] = None
+        self.usd = self._usd_rate  # coin -> dollar rate or None (tests replace it)
+
+    @property
+    def store_c(self) -> SimStore:
+        if self._store_c is None:
+            self._store_c = SimStore(self.store.db_path, strategy="C")
+        return self._store_c
+
+    @property
+    def clist(self) -> CListStore:
+        if self._clist is None:
+            self._clist = CListStore(self.store.db_path)
+        return self._clist
+
+    def c_on(self) -> bool:
+        return bool(self.sim.strategy_c.enabled)
 
     @property
     def sim(self):
@@ -374,6 +400,8 @@ class PaperTrader:
         books = [Book("A", self.store)]
         if self.sim.strategy_b.enabled:
             books.append(Book("B", self.store_b))
+        if self.c_on():
+            books.append(Book("C", self.store_c))
         return books
 
     def gap_for(self, book: Book, p: Dict[str, Any]) -> float:
@@ -393,6 +421,11 @@ class PaperTrader:
     def is_due(self, pos: Dict[str, Any], now: int) -> bool:
         last = pos.get("last_tick_at")
         return last is None or now - last >= self.interval_for(pos, now) - DUE_SLACK_SECONDS
+
+    def _c_due(self, pos: Dict[str, Any], now: int) -> bool:
+        last = pos.get("last_tick_at")
+        every = max(self.sim.interval_seconds, self.interval_for(pos, now))
+        return last is None or now - last >= every - DUE_SLACK_SECONDS
 
     def seed(self, now: Optional[int] = None) -> None:
         """
@@ -415,8 +448,14 @@ class PaperTrader:
         rules = self.store.failing_rules()
         failing = set(rules)
         for book in self.books():
-            self._seed_book(book, final, passing, rules, now)
+            if book.strategy != "C":
+                self._seed_book(book, final, passing, rules, now)
         self._final_trials(final, passing, failing, now)
+        if self.c_on():
+            try:
+                self._seed_c(passing, rules, now)
+            except Exception:  # Buy List 2 must never stop A and B
+                logger.exception("Strategy C: updating Buy List 2 failed")
 
     def _seed_book(self, book: Book, final, passing, rules: Optional[Dict[str, Optional[str]]] = None,
                    now: Optional[int] = None) -> None:
@@ -519,6 +558,8 @@ class PaperTrader:
                 continue
             self.store.remove_final(slug)
             for book in self.books():
+                if book.strategy == "C":
+                    continue  # Buy List 2 keeps its own collections
                 bpos = pos if book.strategy == "A" else book.store.get_position(slug)
                 if bpos is None or bpos["status"] == "removed":
                     continue
@@ -539,18 +580,32 @@ class PaperTrader:
         for book in self.books():
             for pos in book.store.get_positions():
                 if pos["status"] in ACTIVE_STATUSES:
-                    groups.setdefault(pos["slug"], []).append((book, pos))
+                    # Strategy C's extra items on a collection ("slug~2") share its market read
+                    groups.setdefault(collection_of(pos["slug"]), []).append((book, pos))
         done = 0
         for slug, items in groups.items():
             if not keep_running():
                 break
-            if only_due and not any(self.is_due(pos, now) for _, pos in items):
-                continue
+            ab = [bp for bp in items if bp[0].strategy != "C"]
+            c_items = [bp for bp in items if bp[0].strategy == "C"]
+            if only_due:
+                # A and B keep their own pace; C is checked when it is due, or for free when A or B is
+                ab_due = any(self.is_due(pos, now) for _, pos in ab)
+                # C on its own is checked at the normal pace at most (no faster checks while contested), so the
+                # collections only Buy List 2 watches add little to the bot's OpenSea calls
+                c_due = ab_due or any(self._c_due(pos, now) for _, pos in c_items)
+                if not ab_due:
+                    ab = []
+                if not c_due:
+                    c_items = []
+                if not ab and not c_items:
+                    continue
             market = MarketView(self.provider, slug)
-            # The one with the oldest sales check first, so a single sales download covers both
-            items.sort(key=lambda bp: bp[1].get("last_sale_check") or 0)
+            # The one with the oldest sales check first, so a single sales download covers both; C after A and B
+            ab.sort(key=lambda bp: bp[1].get("last_sale_check") or 0)
+            c_items.sort(key=lambda bp: (lane_no(bp[1]["slug"]), bp[1].get("last_sale_check") or 0))
             checked = False
-            for book, pos in items:
+            for book, pos in ab + c_items:
                 try:
                     self._step(book, pos, now, market)
                     checked = True
@@ -576,10 +631,11 @@ class PaperTrader:
     # ------------------------------------------------------------------
     def _load_costs(self, p: Dict[str, Any], currency: str, market: MarketView) -> None:
         """Name, chain, fees and gas, read at the start of each round."""
-        slug = p["slug"]
+        slug = collection_of(p["slug"])
         coll = market.collection()
         if coll is None:
             raise SimDataError("Couldn't load the collection from OpenSea. Trying again at the next check.")
+        self._note_rates(coll)
         tm = self.config.trade_model
         chain = (coll.contracts[0].chain if coll.contracts and coll.contracts[0].chain else None) \
             or self.state_store.get_collection_chain(slug) or "ethereum"
@@ -595,6 +651,20 @@ class PaperTrader:
             "royalty_pct": float(royalty or 0.0),
             "gas": gas_estimate(chain, currency, overrides=tm.chain_gas, ethereum_default=tm.gas_estimate_eth),
         })
+
+    def _entry_metrics(self, book: Book, p: Dict[str, Any]) -> Optional[str]:
+        """The bot's measurements saved with a fill; strategy C adds the coin's dollar rate at that moment."""
+        m = self._bot_metrics(collection_of(p["slug"]))
+        if book.strategy != "C":
+            return m
+        try:
+            d = json.loads(m) if m else {}
+        except ValueError:
+            d = {}
+        rate = self.usd(p.get("currency"))
+        if rate:
+            d["usd_rate"] = rate
+        return json.dumps(d, default=str)
 
     def _bot_metrics(self, slug: str) -> Optional[str]:
         """
@@ -642,6 +712,8 @@ class PaperTrader:
         ticks: List[tuple] = []
         trades: List[Dict[str, Any]] = []
         seen: List[tuple] = []
+        claims: List[tuple] = []   # strategy C: sales this item used, so another of its items can't use them too
+        mkt: List[tuple] = []      # strategy C: real sale prices, for the price the spread is measured against
         tm, sim = self.config.trade_model, self.sim
 
         def say(kind: str, message: str) -> None:
@@ -674,7 +746,10 @@ class PaperTrader:
                 if not complete:
                     say("problem", "More than 1,000 sales since the last check. Only the newest were read, so a "
                                    "fill or sale may have been missed.")
-                sold_now, pending = self._judge_sales(book, p, sales, floor, costs, groups, trades, seen, say)
+                sold_now, pending = self._judge_sales(book, p, sales, floor, costs, groups, trades, seen, say,
+                                                      claims=claims)
+                if book.strategy == "C":
+                    mkt = self._c_market_rows(collection_of(slug), sales, cur, groups)
                 p["last_sale_check"] = now
         else:
             p["last_sale_check"] = now
@@ -689,13 +764,16 @@ class PaperTrader:
                 say("start", "Cool-off after the stop-loss is over: bidding again.")
             top_offer = market.top_offer(cur, groups)
             top = top_offer.price_value if top_offer else None
-            self._update_bid(book, p, top, floor, costs, now, say)
+            if book.strategy == "C":
+                self._update_bid_c(book, p, top, floor, costs, now, say, mkt)
+            else:
+                self._update_bid(book, p, top, floor, costs, now, say)
             ticks.append((slug, now, p["round"], "bidding", p["bid"], top, floor, None))
         elif p["status"] == "holding":
             self._hold(book, p, floor, costs, groups, market, now, pending, ticks, trades, say)
         p["last_tick_at"] = now
 
-        if not book.store.save_round(p, rev, events, ticks, trades, seen):
+        if not book.store.save_round(p, rev, events, ticks, trades, seen, claims=claims, market=mkt):
             logger.info("Simulation: %s (strategy %s) was changed during the check; skipped this round.",
                         slug, book.strategy)
 
@@ -827,14 +905,24 @@ class PaperTrader:
         }
 
     def _judge_sales(self, book: Book, p, sales: List[SaleEvent], floor, costs: Costs, groups, trades, seen,
-                     say) -> Tuple[bool, bool]:
+                     say, claims: Optional[List[tuple]] = None) -> Tuple[bool, bool]:
         """
         Judges each real sale once, oldest first, against the offer or listing that stood at that moment.
         Returns (sold, a sale is still waiting for its OpenSea order look-up).
+        Strategy C counts more strictly (see strategy_c.py), and a sale one of a collection's items used can't
+        buy or sell another of them (claims).
         """
         slug, cur = p["slug"], p["currency"]
+        strict = book.strategy == "C"
+        coll = collection_of(slug)
         fresh = sorted((e for e in sales if e.event_id), key=lambda e: e.event_timestamp)
         already = book.store.seen_sales(slug, (e.event_id for e in fresh))
+        taken = book.store.claimed(coll, (e.event_id for e in fresh)) if strict else set()
+
+        def claim(ev) -> None:
+            if strict and claims is not None:
+                claims.append((coll, ev.event_id, ev.event_timestamp))
+                taken.add(ev.event_id)
         wash = _wash_keys(fresh)  # trading with yourself is not a market
         round_ticks = book.store.get_ticks(slug, round_no=p["round"])
         budget = [ORDER_LOOKUPS_PER_CHECK]
@@ -848,19 +936,29 @@ class PaperTrader:
             pending = False
             if price is None or ev.event_id in wash or t is None or not same_currency(ev.price_currency, cur, groups):
                 pass
+            elif ev.event_id in taken:
+                pass  # another of this collection's items (strategy C) already bought or sold with this sale
             # Only sales made while this offer stood: not before it went up, e.g. while Stopped
             elif (p["status"] == "bidding" and t["phase"] == "bidding" and t["bid"]
                   and ev.event_timestamp >= (p.get("round_started_at") or 0)):
-                verdict = self._fill_verdict(ev, price, t["bid"], budget)
+                verdict = (self._fill_verdict_strict(ev, price, t, budget) if strict
+                           else self._fill_verdict(ev, price, t["bid"], budget))
                 pending = verdict == "pending"
                 if verdict == "fill":
                     p.update({"status": "holding", "entry_price": t["bid"], "entry_at": ev.event_timestamp,
                               "entry_tx": ev.transaction, "entry_token": ev.token_id, "ask": None, "listed_at": None,
-                              "entry_metrics": self._bot_metrics(slug), **EXIT_FIELDS})
-                    say("filled", f"Offer filled: bought #{ev.token_id or '?'} for {fmt_price(t['bid'], cur)}. "
-                                  f"A seller sold one for {fmt_price(price, cur)}, less than our offer, "
-                                  f"so ours would have been taken.")
-                elif verdict == "ignored":
+                              "entry_metrics": self._entry_metrics(book, p) if strict else self._bot_metrics(slug),
+                              **EXIT_FIELDS})
+                    claim(ev)
+                    if strict:
+                        say("filled", f"Offer filled: bought #{ev.token_id or '?'} for {fmt_price(t['bid'], cur)}. "
+                                      f"A seller accepted a collection offer of {fmt_price(price, cur)} while ours "
+                                      f"was the best, so ours would have been taken.")
+                    else:
+                        say("filled", f"Offer filled: bought #{ev.token_id or '?'} for {fmt_price(t['bid'], cur)}. "
+                                      f"A seller sold one for {fmt_price(price, cur)}, less than our offer, "
+                                      f"so ours would have been taken.")
+                elif verdict == "ignored" and not strict:
                     say("ignored", f"Ignored a sale at {fmt_price(price, cur)}: far below our offer, and OpenSea "
                                    f"doesn't show it as an accepted offer (likely a private sale or transfer).")
                 elif verdict == "no":
@@ -869,7 +967,12 @@ class PaperTrader:
                   and ev.event_timestamp >= (p.get("listed_at") or 0)):
                 ask = t["ask"]
                 stop = t["phase"] == "stoploss"
-                if stop:
+                if strict and not stop:
+                    # Strategy C: ours must have been the cheapest at both checks around the sale
+                    floors = [f for f in (t["floor"], floor) if f]
+                    ref_floor = min(floors) if floors else 0.0
+                    cheapest = bool(ref_floor) and ask < ref_floor
+                elif stop:
                     # A stop-loss listing must have been the cheapest the whole time: under the lower of the floors
                     # at the check that set it and this one (a falling floor doesn't flatter it)
                     floors = [f for f in (t["floor"], floor) if f]
@@ -884,13 +987,14 @@ class PaperTrader:
                 if price >= ask and cheapest and (not ref_floor or price <= ref_floor * max_pct / 100.0):
                     kind, offer_type = self._order(ev, budget)
                     pending = kind == "pending"
-                    if stop:
+                    if stop or strict:
                         # Only a buyer taking a listing buys ours (a seller accepting a bid is not a buyer)
                         ok = kind == "listing" or (kind is None and price >= ref_floor)
                     else:
                         # A seller accepting an offer for one particular item is not a buyer choosing a listing
                         ok = not (kind == "offer" and offer_type in ("trait", "item"))
                     if not pending and ok:
+                        claim(ev)
                         self._sell(book, p, ev, price, ask, costs, trades, say, how="stoploss" if stop else "sold")
                         round_ticks = []  # the next round has no prices yet
                         sold = True
@@ -941,6 +1045,24 @@ class PaperTrader:
             say("missed", f"Missed a fill: a seller accepted another offer of {fmt_price(price, cur)}, above our "
                           f"{gap:g}% limit ({fmt_price(limit, cur)}).")
         return False
+
+    def _fill_verdict_strict(self, ev: SaleEvent, price: float, t: Dict[str, Any], budget: List[int]) -> str:
+        """
+        Strategy C: a fill only when OpenSea shows a seller accepted a collection offer at or under our price, and
+        ours was the best offer at the last check. fill, no (paid more than our offer), pending, or ignored.
+        """
+        bid = t["bid"]
+        if price > bid:
+            return "no"
+        top = t.get("competitor_top")
+        if top is not None and top >= bid:
+            return "ignored"  # someone else's offer was the best: theirs was taken, not ours
+        kind, offer_type = self._order(ev, budget)
+        if kind == "pending":
+            return "pending"
+        if kind == "offer" and offer_type in ("collection", None):
+            return "fill"
+        return "ignored"
 
     def _fill_verdict(self, ev: SaleEvent, price: float, bid: float, budget: List[int]) -> str:
         """fill, no, ignored (far below our offer and not an accepted offer) or pending (ask OpenSea next check)."""
@@ -996,10 +1118,11 @@ class PaperTrader:
                       "entry_token": None, "ask": None, "listed_at": None, "entry_metrics": None})
 
     def _update_bid(self, book: Book, p: Dict[str, Any], top: Optional[float], floor: Optional[float],
-                    costs: Costs, now: int, say) -> None:
+                    costs: Costs, now: int, say, limit_floor: Optional[float] = None) -> None:
+        """limit_floor: the price the spread is measured against, if not the floor (strategy C)."""
         cur, prev, prev_state = p["currency"], p.get("bid"), p.get("bid_state")
         gap_value = self.gap_for(book, p)
-        bid, state, limit = decide_bid(top, floor, costs, gap_value, self.sim.outbid_step_pct, prev)
+        bid, state, limit = decide_bid(top, limit_floor or floor, costs, gap_value, self.sim.outbid_step_pct, prev)
         stepped = False
         if book.strategy == "B":
             before = gap_value
@@ -1074,3 +1197,244 @@ class PaperTrader:
         if state != "capped":
             p["capped_since"] = None
         return bid, state, limit, new_gap
+
+    # ------------------------------------------------------------------
+    # Strategy C (Buy List 2)
+    # ------------------------------------------------------------------
+    def _note_rates(self, coll) -> None:
+        """Keeps the dollar prices OpenSea lists with a collection's payment coins (no extra calls)."""
+        try:
+            got = prices_from_payment_tokens((getattr(coll, "raw_data", None) or {}).get("payment_tokens"))
+        except Exception:
+            return
+        now = time.time()
+        for coin, usd in got.items():
+            self._rates[coin] = (usd, now)
+
+    def _usd_rate(self, currency: Optional[str]) -> Optional[float]:
+        """A coin's dollar price: OpenSea's from the last few hours, else the dashboard's price book."""
+        coin = canonical(currency)
+        if not coin:
+            return None
+        if coin in STABLECOINS:
+            return 1.0
+        got = self._rates.get(coin)
+        if got and time.time() - got[1] < 6 * 3600:
+            return got[0]
+        row = self._book_prices().get(coin)
+        usd = row.get("usd") if isinstance(row, dict) else None
+        if isinstance(usd, (int, float)) and usd > 0:
+            return float(usd)
+        return got[0] if got else None
+
+    def _book_prices(self) -> Dict[str, Any]:
+        """The price book's prices, read at most every 10 minutes (a slow or failing look-up never holds up A)."""
+        cached, at = getattr(self, "_book_cache", ({}, 0.0))
+        if time.time() - at < 600:
+            return cached
+        try:
+            if self._price_book is None:
+                self._price_book = PriceBook(self.state_store)
+            cached = self._price_book.prices() or {}
+        except Exception:
+            cached = cached or {}
+        self._book_cache = (cached, time.time())
+        return cached
+
+    def _c_market_rows(self, coll: str, sales: List[SaleEvent], cur: str, groups) -> List[tuple]:
+        """Real sale prices to keep for the price the spread is measured against (no wash trades)."""
+        wash = _wash_keys(sales)
+        rows = []
+        for ev in sales:
+            price = per_item_price(ev)
+            if ev.event_id and price and ev.event_id not in wash and same_currency(ev.price_currency, cur, groups):
+                rows.append((coll, ev.event_id, ev.event_timestamp, price, ev.price_currency))
+        return rows
+
+    def c_reference(self, coll: str, floor: Optional[float], currency: Optional[str], now: int,
+                    extra: Iterable[tuple] = ()) -> Dict[str, Any]:
+        """The price strategy C measures its spread against (see strategy_c.reference_price)."""
+        cfg = self.sim.strategy_c
+        since = int(now - cfg.sale_window_days * 86400)
+        seen = {}
+        for s in self.store_c.market_sales(coll, since):
+            seen[(s["ts"], round(s["price"], 12))] = s
+        for _c, _eid, ts, price, cur in extra:
+            if ts >= since:
+                seen[(ts, round(price, 12))] = {"ts": ts, "price": price, "currency": cur}
+        # Before the simulation has seen a week of sales: the floor-price sales the bot's own check found
+        for s in self._bot_floor_sales(coll, since):
+            seen.setdefault((s["ts"], round(s["price"], 12)), s)
+        max_pct = self.config.filters.trading_frequency.floor_sale_max_pct
+        return reference_price(floor, seen.values(), currency or "", same_coin, cfg, max_pct)
+
+    def _bot_floor_sales(self, coll: str, since: int) -> List[Dict[str, Any]]:
+        """Floor-price sales (listings bought at about the floor) from the bot's latest rule check, if recent."""
+        try:
+            r = self.state_store.get_result(coll)
+        except Exception:
+            return []
+        rows = (((r or {}).get("details") or {}).get("floor_sales") or {}).get("rows") or []
+        return [{"ts": x["ts"], "price": x["price"], "currency": x.get("currency")} for x in rows
+                if x.get("label") == "floor" and isinstance(x.get("price"), (int, float)) and (x.get("ts") or 0) >= since]
+
+    def _update_bid_c(self, book: Book, p: Dict[str, Any], top: Optional[float], floor: Optional[float],
+                      costs: Costs, now: int, say, mkt: List[tuple]) -> None:
+        """Strategy C: the spread against real sale prices, and only items worth min..max dollars."""
+        cfg, cur = self.sim.strategy_c, p["currency"]
+        coll = collection_of(p["slug"])
+        ref = self.c_reference(coll, floor, cur, now, mkt)
+        want, state, _limit = decide_bid(top, ref["price"], costs, self.gap_for(book, p), self.sim.outbid_step_pct,
+                                         p.get("bid"))
+        rate = self.usd(cur)
+        if want is not None and state not in ("no_floor", "paused"):
+            usd = want * rate if rate else None
+            if not in_range(usd, p.get("chain"), cfg):
+                if p.get("bid_state") != "out_of_range":
+                    lo = min_item_usd(p.get("chain"), cfg)
+                    worth = f"${usd:,.0f}" if usd is not None else "an unknown dollar amount (no coin price yet)"
+                    say("paused", f"No offer: it would be worth {worth}, outside Buy List 2's ${lo:,.0f} to "
+                                  f"${cfg.max_item_usd:,.0f} range.")
+                p.update({"bid": None, "bid_state": "out_of_range", "competitor_top": top,
+                          "floor": floor if floor else p.get("floor")})
+                if p.get("round_started_at") is None:
+                    p["round_started_at"] = now
+                return
+        if ref["basis"] == "sales" and p.get("bid") is None:
+            say("reference", f"Spread measured against recent real sales ({fmt_price(ref['price'], cur)}, the "
+                             f"median of {ref['sales']}), lower than the {fmt_price(floor, cur)} floor.")
+        self._update_bid(book, p, top, floor, costs, now, say, limit_floor=ref["price"])
+
+    def _seed_c(self, passing, rules: Dict[str, Optional[str]], now: int) -> None:
+        """
+        Keeps Buy List 2 and strategy C's positions in step:
+        - once, at the start: the collections where strategy A made a quick profit (sold within fast_sale_days)
+          on an item worth min..max dollars;
+        - new candidates of that size join on trial, while there is room;
+        - members leave for a real reason only (see _c_leave_reason);
+        - each member gets one position per item it may hold (more once it sells fast).
+        """
+        cfg, clist, store = self.sim.strategy_c, self.clist, self.store_c
+        if clist.meta("seeded") is None:
+            self._c_first_list(now)
+            clist.set_meta("seeded", str(now))
+        members = {m["slug"]: m for m in clist.items()}
+        active = [m for m in members.values() if m["state"] != STATE_LEFT]
+        c_trades = store.get_trades(limit=100000)
+        by_coll: Dict[str, List[Dict[str, Any]]] = {}
+        for t in c_trades:
+            by_coll.setdefault(collection_of(t["slug"]), []).append(t)
+        lanes: Dict[str, List[Dict[str, Any]]] = {}
+        for pos in store.get_positions(include_removed=True):
+            lanes.setdefault(collection_of(pos["slug"]), []).append(pos)
+
+        # New candidates of the right size join on trial
+        room = cfg.max_collections - len(active)
+        if room > 0:
+            a_pos = {q["slug"]: q for q in self.store.get_positions()}
+            for slug in sorted(passing):
+                if room <= 0:
+                    break
+                m = members.get(slug)
+                if m and (m["state"] != STATE_LEFT or now - (m.get("left_at") or 0) < cfg.rejoin_after_days * 86400
+                          or (m.get("left_why") or "").startswith(REMOVED_BY_YOU)):
+                    continue
+                q = a_pos.get(slug)
+                rate = self.usd(q.get("currency")) if q else None
+                usd = q["bid"] * rate if q and q.get("bid") and rate else None
+                if not in_range(usd, q.get("chain") if q else None, cfg):
+                    continue
+                clist.add(slug, STATE_TRIAL, "New candidate of the right size: on trial", now, q.get("chain"), usd)
+                room -= 1
+            members = {m["slug"]: m for m in clist.items()}
+
+        for slug, m in members.items():
+            trades = by_coll.get(slug, [])
+            mine = lanes.get(slug, [])
+            if m["state"] != STATE_LEFT:
+                why = self._c_leave_reason(m, trades, mine, rules.get(slug), now)
+                if why:
+                    clist.set_state(slug, STATE_LEFT, why, now)
+                    m["state"] = STATE_LEFT
+                elif m["state"] == STATE_TRIAL and any(t.get("how") in SALE_KINDS and (t.get("net") or 0) > 0
+                                                        and (t.get("exit_at") or 0) >= (m.get("added_at") or 0)
+                                                        for t in trades):
+                    clist.set_state(slug, STATE_PROVEN, "Trial passed: a profitable round", now)
+                    store.log(slug, "kept", "Trial passed: a profitable round, so it stays on Buy List 2.")
+            if m["state"] == STATE_LEFT:
+                self._c_close(slug, mine, m.get("left_why") or "Left Buy List 2")
+                continue
+            want = allowed_items(trades, cfg)
+            have = {q["slug"]: q for q in mine}
+            for n in range(1, want + 1):
+                key = lane_key(slug, n)
+                q = have.get(key)
+                if q is None:
+                    note = ("On Buy List 2. The first offer goes in at the next check." if n == 1 else
+                            f"Sells fast, so Buy List 2 now bids for item {n} as well.")
+                    store.add_position(key, note=note, source="buy_list_c")
+                elif q["status"] == "removed":
+                    store.set_status(key, "start", note="Back on Buy List 2: bidding again.")
+                elif q.get("leaving"):
+                    store.set_fields(key, leaving=0, event=("start", "Back on Buy List 2: it bids again after this sale."))
+
+    def _c_first_list(self, now: int) -> None:
+        """Buy List 2 to start with: strategy A's quick profits on items of the right size, best first."""
+        cfg = self.sim.strategy_c
+        a_pos = {q["slug"]: q for q in self.store.get_positions(include_removed=True)}
+        best: Dict[str, float] = {}
+        usd_of_item: Dict[str, float] = {}
+        for t in self.store.get_trades(limit=100000):
+            if t.get("how") != "sold" or (t.get("net") or 0) <= 0:
+                continue
+            if (t.get("exit_at") or 0) - (t.get("entry_at") or 0) > cfg.fast_sale_days * 86400:
+                continue
+            rate = self.usd(t.get("currency"))
+            usd = t["entry_price"] * rate if rate and t.get("entry_price") else None
+            chain = (a_pos.get(t["slug"]) or {}).get("chain")
+            if not in_range(usd, chain, cfg):
+                continue
+            best[t["slug"]] = best.get(t["slug"], 0.0) + t["net"] * rate
+            usd_of_item[t["slug"]] = usd
+        for slug in sorted(best, key=lambda k: -best[k])[:cfg.max_collections]:
+            self.clist.add(slug, STATE_PROVEN, "Made a quick profit in strategy A at this size", now,
+                           (a_pos.get(slug) or {}).get("chain"), usd_of_item.get(slug))
+            self.store_c.log(slug, "added", "On Buy List 2: strategy A made a quick profit here at this size.")
+
+    def _c_leave_reason(self, m: Dict[str, Any], trades: List[Dict[str, Any]], mine: List[Dict[str, Any]],
+                        rule: Optional[str], now: int) -> Optional[str]:
+        cfg = self.sim.strategy_c
+        slug = m["slug"]
+        if rule == "verification":
+            return "Lost its verified (blue tick) status"
+        sold = [t for t in sorted(trades, key=lambda t: t.get("exit_at") or 0) if t.get("how") in SALE_KINDS]
+        last = sold[-cfg.losing_rounds:]
+        if len(last) == cfg.losing_rounds and all((t.get("net") or 0) < 0 for t in last):
+            return f"{cfg.losing_rounds} losing rounds in a row"
+        # Floor far under its 7-day high (from strategy C's own checks of the first item)
+        ticks = self.store_c.get_ticks(slug, since_ts=int(now - 7 * 86400))
+        floors = [t["floor"] for t in ticks if t.get("floor")]
+        if len(floors) >= 2 and floors[-1] <= max(floors) * (1 - cfg.floor_drop_pct / 100.0):
+            return f"Floor fell {cfg.floor_drop_pct:g}% or more from its 7-day high"
+        holding = any(q["status"] == "holding" for q in mine)
+        if not holding:
+            fills = [t.get("entry_at") or 0 for t in trades] + [q.get("entry_at") or 0 for q in mine]
+            since = max([m.get("added_at") or 0] + fills)
+            if m["state"] == STATE_TRIAL and now - (m.get("trial_started_at") or m.get("added_at") or now) >= \
+                    cfg.trial_days * 86400:
+                return f"Trial over: no profitable round in {cfg.trial_days:g} days"
+            if now - since >= cfg.idle_days * 86400:
+                return f"No buy in {cfg.idle_days:g} days"
+        return None
+
+    def _c_close(self, slug: str, mine: List[Dict[str, Any]], why: str) -> None:
+        """A collection that left Buy List 2: offers come down now; a bought item is sold first."""
+        store = self.store_c
+        for q in mine:
+            if q["status"] == "holding":
+                if not q.get("leaving"):
+                    store.set_fields(q["slug"], leaving=1, event=(
+                        "stop", f"{why}: no new offers. It leaves Buy List 2 once the bought item sells."))
+            elif q["status"] in ("bidding", "stopped"):
+                store.auto_remove(q["slug"], f"{why}: it leaves Buy List 2.")
+

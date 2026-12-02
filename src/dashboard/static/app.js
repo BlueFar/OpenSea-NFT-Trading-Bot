@@ -190,6 +190,7 @@
     if (page === "final" && window.SimPage) window.SimPage.loadFinal();
     if (page === "band" && window.BandPage) window.BandPage.load();
     if (page === "buy" && window.BandPage) window.BandPage.loadBuy();
+    if (page === "buy2" && window.Buy2Page) window.Buy2Page.load();
     if (page === "final" && window.BandPage) window.BandPage.loadFinalMoney();
   }
   document.querySelectorAll(".nav button").forEach(function (b) { b.addEventListener("click", function () { go(b.getAttribute("data-page")); }); });
@@ -1054,6 +1055,7 @@
     if (page === "final" && window.SimPage) window.SimPage.loadFinal();
     if (page === "band" && window.BandPage) window.BandPage.load();
     if (page === "buy" && window.BandPage) window.BandPage.loadBuy();
+    if (page === "buy2" && window.Buy2Page) window.Buy2Page.load();
     if (page === "final" && window.BandPage) window.BandPage.loadFinalMoney();
   }
   // Shared with sim.js (the Simulation page)

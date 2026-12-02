@@ -20,7 +20,9 @@ from ..simulation.engine import check_interval, closing_trade, describe_position
 from ..simulation.buylist import (BuyListStore, bot_settings, build_band, buy_warnings, entry_key, held_value,
                                   market_facts, readiness)
 from ..simulation.record import track_record
-from ..simulation.store import SimStore
+from ..simulation.store import SALE_KINDS, SimStore
+from ..simulation.strategy_c import (REMOVED_BY_YOU, STATE_LEFT, STATE_PROVEN, CListStore, collection_of, lane_no,
+                                     min_item_usd, reference_price, same_coin, usd_of)
 from ..runtime.control import BotProcessManager, PID_FILE, LOG_FILE, WORKSPACE_ROOT  # noqa: F401 (re-exported)
 from ..utils.logging import setup_logger
 from ..utils.net import use_ipv4_only
@@ -37,6 +39,7 @@ STATIC_FILES = {
     "/static/app.js": ("app.js", "application/javascript; charset=utf-8"),
     "/static/sim.js": ("sim.js", "application/javascript; charset=utf-8"),
     "/static/band.js": ("band.js", "application/javascript; charset=utf-8"),
+    "/static/buy2.js": ("buy2.js", "application/javascript; charset=utf-8"),
 }
 
 # Rule key -> (config attribute holding the limit, or None for yes/no rules)
@@ -191,6 +194,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/final": lambda: self._handle_get_final(),
             "/api/band": lambda: self._handle_get_band(query),
             "/api/buylist": lambda: self._handle_get_buylist(),
+            "/api/buylist2": lambda: self._handle_get_buylist2(),
         }
         if path in routes:
             routes[path]()
@@ -216,6 +220,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._handle_final_action(path.rsplit("/", 1)[-1])
         elif path.startswith("/api/buylist/"):
             self._handle_buylist_action(path.rsplit("/", 1)[-1])
+        elif path.startswith("/api/buylist2/"):
+            self._handle_buylist2_action(path.rsplit("/", 1)[-1])
         else:
             self._send_text("Not Found", status=404)
 
@@ -733,6 +739,19 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             store = type(self).sim_store_b = SimStore(self.state_store.db_path, strategy="B")
         return store
 
+    def _sim_store_c(self) -> SimStore:
+        """Strategy C's positions (Buy List 2), kept beside A's and B's."""
+        store = getattr(type(self), "sim_store_c", None)
+        if store is None or store.db_path != self.state_store.db_path:
+            store = type(self).sim_store_c = SimStore(self.state_store.db_path, strategy="C")
+        return store
+
+    def _clist(self) -> CListStore:
+        store = getattr(type(self), "clist_store", None)
+        if store is None or store.db_path != self.state_store.db_path:
+            store = type(self).clist_store = CListStore(self.state_store.db_path)
+        return store
+
     def _sim_config(self) -> BotConfig:
         try:
             return load_config(self.config_path)
@@ -786,9 +805,18 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             events = events[:100]
         for e in events:
             e["name"] = names.get(e["slug"], e["slug"])
+        c_on = cfg.simulation.strategy_c.enabled
+        c_positions, trades_c = [], []
+        if c_on:
+            store_c = self._sim_store_c()
+            c_positions = [describe_position(p, discount) for p in store_c.get_positions()]
+            trades_c = store_c.get_trades(limit=10000)
         summary = self.state_store.get_status_summary()
         sim = cfg.simulation
         self._send_json({
+            "strategy_c": {"enabled": c_on, **sim.strategy_c.model_dump()},
+            "c_positions": c_positions,
+            "trades_c": trades_c,
             "enabled": sim.enabled,
             "include_candidates": sim.include_candidates,
             "final": [f["slug"] for f in store.get_final_list()],
@@ -1117,6 +1145,148 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             })
         self._send_json({"items": items, "paused_all": buy.paused_all(), "tradable": buy.tradable(),
                          "live_bot": False})
+
+    # ------------------------------------------------------------------
+    # Buy List 2 (strategy C)
+    # ------------------------------------------------------------------
+    def _handle_get_buylist2(self):
+        import time
+        now = int(time.time())
+        cfg = self._sim_config()
+        ccfg = cfg.simulation.strategy_c
+        if not ccfg.enabled:
+            self._send_json({"enabled": False, "items": [], "bids": [], "held": [], "trades": [], "events": []})
+            return
+        store, clist = self._sim_store_c(), self._clist()
+        discount = cfg.trade_model.target_sale_discount_from_floor_pct
+        rate_now = self._rate_now()
+        max_pct = cfg.filters.trading_frequency.floor_sale_max_pct
+        positions = store.get_positions(include_removed=True)
+        trades = store.get_trades(limit=100000)
+        names = {collection_of(p["slug"]): p.get("name") or collection_of(p["slug"]) for p in positions}
+        images = {collection_of(p["slug"]): p.get("image") for p in positions if p.get("image")}
+
+        def rate_at_entry(x):
+            return usd_of(x) or rate_now(x.get("currency"))
+
+        bids, held, done = [], [], []
+        lanes: Dict[str, List[Dict[str, Any]]] = {}
+        for p in positions:
+            coll = collection_of(p["slug"])
+            lanes.setdefault(coll, []).append(p)
+            if p["status"] == "removed":
+                continue
+            rn = rate_now(p.get("currency"))
+            if p["status"] == "bidding" and p.get("bid"):
+                bids.append({"slug": coll, "placed_at": p.get("round_started_at") or p.get("created_at"),
+                             "bid_usd": p["bid"] * rn if rn else 0.0, "bid_state": p.get("bid_state")})
+            elif p.get("entry_price") is not None and p["status"] in ("holding", "stopped"):
+                r0 = rate_at_entry(p)
+                hv = held_value(p, None, discount)
+                cost = p["entry_price"] * r0 if r0 else None
+                value = hv["value"] * rn if hv and rn else None
+                held.append({"slug": coll, "entry_at": p.get("entry_at"), "cost_usd": cost or 0.0, "value_usd": value,
+                             "net_usd": (value - cost) if value is not None and cost is not None else None})
+        for t in trades:
+            if t.get("how") not in SALE_KINDS:
+                continue
+            r0 = rate_at_entry(t)
+            done.append({"slug": collection_of(t["slug"]), "name": names.get(collection_of(t["slug"])),
+                         "currency": t.get("currency"), "entry_price": t.get("entry_price"),
+                         "exit_price": t.get("exit_price"), "entry_at": t.get("entry_at"), "exit_at": t.get("exit_at"),
+                         "net": t.get("net"), "roi_pct": t.get("roi_pct"), "how": t.get("how"),
+                         "net_usd": (t.get("net") or 0) * r0 if r0 else 0.0, "cost_usd": (t.get("entry_price") or 0) * r0 if r0 else None,
+                         "days_held": round(((t.get("exit_at") or 0) - (t.get("entry_at") or 0)) / 86400.0, 1)})
+        done.sort(key=lambda t: t.get("exit_at") or 0, reverse=True)
+
+        items = []
+        for m in clist.items():
+            coll = m["slug"]
+            mine = sorted(lanes.get(coll, []), key=lambda p: lane_no(p["slug"]))
+            first = next((p for p in mine if lane_no(p["slug"]) == 1), None) or {}
+            mt = [t for t in done if t["slug"] == coll]
+            cur = first.get("currency")
+            rn = rate_now(cur)
+            floor = first.get("floor")
+            since = now - int(ccfg.sale_window_days * 86400)
+            sales = store.market_sales(coll, since)
+            try:
+                bot = (self.state_store.get_result(coll) or {}).get("details") or {}
+                sales += [{"ts": x["ts"], "price": x["price"], "currency": x.get("currency")}
+                          for x in ((bot.get("floor_sales") or {}).get("rows") or [])
+                          if x.get("label") == "floor" and isinstance(x.get("price"), (int, float)) and (x.get("ts") or 0) >= since]
+            except Exception:
+                pass
+            ref = reference_price(floor, sales, cur or "", same_coin, ccfg, max_pct) if cur else None
+            weeks = max(1.0, (now - (m.get("added_at") or now)) / (7 * 86400.0))
+            profit = sum(t["net_usd"] for t in mt)
+            items.append({
+                **m, "name": names.get(coll, coll), "image": images.get(coll), "chain": first.get("chain") or m.get("chain"),
+                "currency": cur, "floor": floor, "floor_usd": floor * rn if floor and rn else None,
+                "reference": ref, "min_usd": min_item_usd(first.get("chain") or m.get("chain"), ccfg),
+                "lanes": [{"key": p["slug"], "n": lane_no(p["slug"]), "status": p["status"], "bid": p.get("bid"),
+                           "bid_usd": p["bid"] * rn if p.get("bid") and rn else None, "bid_state": p.get("bid_state"),
+                           "max_bid": p.get("max_bid"), "entry_price": p.get("entry_price"), "ask": p.get("ask"),
+                           "entry_at": p.get("entry_at"), "leaving": bool(p.get("leaving")), "note": p.get("note"),
+                           "stop_loss_at": p.get("stop_loss_at")}
+                          for p in mine if p["status"] != "removed"],
+                "rounds": len(mt), "wins": sum(1 for t in mt if t["net_usd"] > 0), "profit_usd": profit,
+                "per_week_usd": profit / weeks if m["state"] != STATE_LEFT else None,
+            })
+        items.sort(key=lambda i: (i["state"] == STATE_LEFT, -(i["profit_usd"] or 0), i.get("added_at") or 0))
+
+        # The comparison: dollars a week, strategy C against strategy A, over the same weeks
+        started = int(clist.meta("seeded") or now)
+        if started < 1_000_000_000:  # not a time (older marker)
+            started = now
+        weeks = max(1.0, (now - started) / (7 * 86400.0))
+        c_real = sum(t["net_usd"] for t in done if (t.get("exit_at") or 0) >= started)
+        a_real = 0.0
+        for t in self._sim_store().get_trades(limit=100000):
+            if t.get("how") in SALE_KINDS and (t.get("exit_at") or 0) >= started:
+                r = rate_now(t.get("currency"))
+                a_real += (t.get("net") or 0) * r if r else 0.0
+        events = store.get_events(60)
+        for e in events:
+            e["name"] = names.get(collection_of(e["slug"]), collection_of(e["slug"]))
+            e["item"] = lane_no(e["slug"])
+        self._send_json({
+            "enabled": True, "settings": ccfg.model_dump(), "started_at": started,
+            "compare": {"weeks": weeks, "c_usd": c_real, "a_usd": a_real,
+                        "c_per_week": c_real / weeks, "a_per_week": a_real / weeks},
+            "items": items, "bids": bids, "held": held, "trades": done, "events": events,
+            "exit_discount_pct": discount,
+        })
+
+    def _handle_buylist2_action(self, action: str):
+        import time
+        if action not in ("add", "remove"):
+            self._send_json({"error": "Unknown action"}, status=404)
+            return
+        if not self._sim_config().simulation.strategy_c.enabled:
+            self._send_json({"error": "Buy List 2 is switched off."}, status=409)
+            return
+        body = self._read_json_body()
+        slug = self._slug_from(body.get("slug"))
+        if not slug:
+            self._send_json({"error": "Enter an OpenSea collection link or name."}, status=400)
+            return
+        clist, now = self._clist(), int(time.time())
+        cur = clist.get(slug)
+        if action == "remove":
+            if cur is None or cur["state"] == STATE_LEFT:
+                self._send_json({"error": "That collection isn't on Buy List 2."}, status=404)
+                return
+            clist.set_state(slug, STATE_LEFT, REMOVED_BY_YOU, now)  # the bot takes its offers down at the next check
+            self._send_json({"success": True})
+            return
+        if cur is not None and cur["state"] != STATE_LEFT:
+            self._send_json({"error": "That collection is already on Buy List 2."}, status=409)
+            return
+        if self._sim_store().get_position(slug) is None and not self._collection_exists(slug):
+            return
+        clist.add(slug, STATE_PROVEN, "Added by you", now)
+        self._send_json({"success": True})
 
     def _handle_buylist_action(self, action: str):
         import time

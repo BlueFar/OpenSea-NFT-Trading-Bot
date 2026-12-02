@@ -353,7 +353,8 @@
     }, function (err) { N.toast(err.message || "Couldn't add it."); }).then(function () { btn.disabled = false; });
   });
 
-  window.BandPage = { load: loadBand, loadBuy: loadBuy, loadFinalMoney: function () { loadScoped("final"); } };
+  window.BandPage = { load: loadBand, loadBuy: loadBuy, loadFinalMoney: function () { loadScoped("final"); },
+                     money: moneyInto };
   var start = (location.hash || "").slice(1);
   if (start === "band") loadBand();
   if (start === "buy") loadBuy();

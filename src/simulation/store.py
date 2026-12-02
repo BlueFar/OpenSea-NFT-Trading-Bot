@@ -31,8 +31,8 @@ EXIT_FIELDS = {"market_floor": None, "under_since": None, "above_since": None, "
 # Longest gap between two checks counted as time spent bidding (the bot may have been off)
 MAX_CHECK_GAP_SECONDS = 3600
 # Strategy A (the rules shown on the dashboard) keeps the original sim_ tables; strategy B, a second set of
-# virtual offers judged on the same market data, has its own copy under simb_.
-STRATEGY_PREFIX = {"A": "sim_", "B": "simb_"}
+# virtual offers judged on the same market data, has its own copy under simb_; strategy C (Buy List 2) under simc_.
+STRATEGY_PREFIX = {"A": "sim_", "B": "simb_", "C": "simc_"}
 
 
 class SimStore:
@@ -48,6 +48,9 @@ class SimStore:
         pre = STRATEGY_PREFIX[strategy]
         self.T_POS, self.T_TICKS, self.T_TRADES = pre + "positions", pre + "ticks", pre + "trades"
         self.T_EVENTS, self.T_SEEN = pre + "events", pre + "seen_sales"
+        # Strategy C only: real sales used by one of a collection's items (one sale buys or sells one item), and
+        # the real sale prices it measures the spread against
+        self.T_CLAIMS, self.T_MARKET = pre + "claims", pre + "market_sales"
         self._init_db()
 
     def _conn(self) -> sqlite3.Connection:
@@ -133,6 +136,12 @@ class SimStore:
                 )
             """)
             c.execute("CREATE TABLE IF NOT EXISTS sim_meta (key TEXT PRIMARY KEY, value TEXT)")
+            if self.strategy == "C":
+                c.execute(f"CREATE TABLE IF NOT EXISTS {self.T_CLAIMS} ("
+                          "collection TEXT, event_id TEXT, ts INTEGER, PRIMARY KEY (collection, event_id))")
+                c.execute(f"CREATE TABLE IF NOT EXISTS {self.T_MARKET} ("
+                          "collection TEXT, event_id TEXT, ts INTEGER, price REAL, currency TEXT, "
+                          "PRIMARY KEY (collection, event_id))")
             conn.commit()
 
     def _backfill_bid_seconds(self, c) -> None:
@@ -312,10 +321,12 @@ class SimStore:
 
     def save_round(self, pos: Dict[str, Any], expected_rev: int, events: Iterable[tuple] = (),
                    ticks: Iterable[tuple] = (), trades: Iterable[Dict[str, Any]] = (),
-                   seen: Iterable[tuple] = ()) -> bool:
+                   seen: Iterable[tuple] = (), claims: Iterable[tuple] = (),
+                   market: Iterable[tuple] = ()) -> bool:
         """
         Writes one check's results in one transaction, only if nobody changed the position meanwhile
         (e.g. Stop pressed on the dashboard). Returns False, writing nothing, if they did.
+        claims (collection, event_id, ts) and market (collection, event_id, ts, price, currency): strategy C only.
         """
         now = int(time.time())
         pos = dict(pos)
@@ -336,6 +347,13 @@ class SimStore:
                 conn.execute(f"INSERT INTO {self.T_TRADES} ({', '.join(keys)}) VALUES ({', '.join('?' * len(keys))})",
                              [t[k] for k in keys])
             conn.executemany(f"INSERT OR IGNORE INTO {self.T_SEEN} (slug, event_id, ts) VALUES (?, ?, ?)", list(seen))
+            if self.strategy == "C":
+                conn.executemany(f"INSERT OR IGNORE INTO {self.T_CLAIMS} (collection, event_id, ts) VALUES (?, ?, ?)",
+                                 list(claims))
+                conn.executemany(f"INSERT OR IGNORE INTO {self.T_MARKET} (collection, event_id, ts, price, currency) "
+                                 "VALUES (?, ?, ?, ?, ?)", list(market))
+                conn.execute(f"DELETE FROM {self.T_CLAIMS} WHERE ts < ?", (now - 10 * 86400,))
+                conn.execute(f"DELETE FROM {self.T_MARKET} WHERE ts < ?", (now - 30 * 86400,))
             # Housekeeping: keep 30 days of checks and 3 days of judged sales
             conn.execute(f"DELETE FROM {self.T_TICKS} WHERE ts < ?", (now - 30 * 86400,))
             conn.execute(f"DELETE FROM {self.T_SEEN} WHERE ts < ?", (now - 3 * 86400,))
@@ -393,6 +411,26 @@ class SimStore:
             rows = conn.execute(f"SELECT ts, slug, kind, message FROM {self.T_EVENTS} WHERE id IN "
                                 f"(SELECT MAX(id) FROM {self.T_EVENTS} WHERE kind != 'problem' GROUP BY slug)").fetchall()
         return {r[1]: {"ts": r[0], "slug": r[1], "kind": r[2], "message": r[3]} for r in rows}
+
+    # Strategy C only --------------------------------------------------
+    def claimed(self, collection: str, event_ids: Iterable[str]) -> set:
+        """Sales already used by one of this collection's items (strategy C)."""
+        ids = [e for e in dict.fromkeys(event_ids) if e]
+        out = set()
+        with self._conn() as conn:
+            for i in range(0, len(ids), 500):
+                part = ids[i:i + 500]
+                out.update(r[0] for r in conn.execute(
+                    f"SELECT event_id FROM {self.T_CLAIMS} WHERE collection=? AND event_id IN ({','.join('?' * len(part))})",
+                    [collection, *part]))
+        return out
+
+    def market_sales(self, collection: str, since_ts: int) -> List[Dict[str, Any]]:
+        """Real sales seen on this collection since since_ts (strategy C), oldest first."""
+        with self._conn() as conn:
+            rows = conn.execute(f"SELECT ts, price, currency FROM {self.T_MARKET} WHERE collection=? AND ts>=? ORDER BY ts",
+                                (collection, since_ts)).fetchall()
+        return [{"ts": r[0], "price": r[1], "currency": r[2]} for r in rows]
 
     def log(self, slug: str, kind: str, message: str):
         with self._conn() as conn:

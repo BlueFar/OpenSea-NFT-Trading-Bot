@@ -38,6 +38,7 @@
   }
 
   function bOn() { return !!(data && data.strategy_b && data.strategy_b.enabled); }
+  function cOn() { return !!(data && data.strategy_c && data.strategy_c.enabled); }
   function bTag() { return '<span class="tag-b" title="Strategy B: the same collections, with a limit that steps down while our offer gets no fills">B</span>'; }
   function limitOf(b, fallback) { return isNum(b && b.limit_pct) ? b.limit_pct : fallback; }
 
@@ -247,21 +248,25 @@
   // Strategy A against strategy B, side by side
   function renderCompare(d) {
     var box = $("simCompare");
-    if (!bOn()) { box.hidden = true; return; }
-    var pos = d.positions || [], b = d.strategy_b;
+    if (!bOn() && !cOn()) { box.hidden = true; return; }
+    var pos = d.positions || [], b = d.strategy_b, c = d.strategy_c || {};
     var a = results(pos, d.trades || []);
-    var bb = results(pos.map(function (p) { return p.b; }).filter(function (x) { return x && x.status !== "removed"; }), d.trades_b || []);
+    var bb = bOn() ? results(pos.map(function (p) { return p.b; }).filter(function (x) { return x && x.status !== "removed"; }), d.trades_b || []) : null;
+    var cc = cOn() ? results(d.c_positions || [], d.trades_c || []) : null;
     function row(name, rule, r) {
       return "<tr><td><strong>" + name + '</strong><div class="sub">' + esc(rule) + '</div></td><td data-l="Best offer held">' + r.onTop + " of " + r.bidding +
         '</td><td data-l="Filled">' + r.filled + '</td><td data-l="Sold">' + r.sold + '</td><td data-l="Missed fills">' + r.missed +
         '</td><td data-l="Profit so far" class="' + (isNum(r.total.usd) && r.total.usd < 0 ? "c-bad" : r.total.any ? "c-good" : "") + '">' + esc(r.total.text) + "</td></tr>";
     }
     box.hidden = false;
-    box.innerHTML = '<div class="section-title"><h2>Two strategies</h2><span>Same collections, same market data</span></div>' +
+    var n = 1 + (bb ? 1 : 0) + (cc ? 1 : 0);
+    box.innerHTML = '<div class="section-title"><h2>' + (n === 3 ? "Three strategies" : "Two strategies") + "</h2><span>" +
+      (cc ? (bb ? "A and B: same collections. C: Buy List 2's own collections" : "C: Buy List 2's own collections") : "Same collections, same market data") + "</span></div>" +
       '<div class="tbl-scroll"><table class="tbl sim-trades"><thead><tr><th>Strategy</th><th>Best offer held</th><th>Filled</th><th>Sold</th>' +
       '<th title="Sales where a seller took someone else\'s higher collection offer, under the floor">Missed fills</th><th>Profit so far</th></tr></thead><tbody>' +
       row("Strategy A", "fixed " + fmt(d.min_profit_gap_pct, 0) + "% limit", a) +
-      row("Strategy B", "limit steps down " + fmt(b.step_pct, 0) + "% a day with no fill, to " + fmt(Math.min(b.lowest_gap_pct, d.min_profit_gap_pct), 0) + "%", bb) +
+      (bb ? row("Strategy B", "limit steps down " + fmt(b.step_pct, 0) + "% a day with no fill, to " + fmt(Math.min(b.lowest_gap_pct, d.min_profit_gap_pct), 0) + "%", bb) : "") +
+      (cc ? row("Strategy C", "Buy List 2: $" + fmt(c.min_item_usd, 0) + "–$" + fmt(c.max_item_usd, 0) + " items, up to " + fmt(c.max_items, 0) + " per collection, stricter counting", cc) : "") +
       "</tbody></table></div>" +
       '<p class="chart-note" style="margin:8px 0 0">Profit counts items still held as if sold ' + fmt(d.exit_discount_pct, 0) + "% under today's floor. The Stats above are strategy A.</p>";
   }
