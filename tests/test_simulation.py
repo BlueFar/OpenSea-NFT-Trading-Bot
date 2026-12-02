@@ -126,6 +126,7 @@ def _trader(tmp_path, market, **sim):
     cfg.simulation.final_list = {}
     cfg.simulation.include_candidates = False
     cfg.simulation.strategy_b.enabled = False  # strategy B has its own tests
+    cfg.simulation.strategy_c.enabled = False  # strategy C too (tests/test_strategy_c.py)
     for k, v in sim.items():
         setattr(cfg.simulation, k, v)
     state = StateStore(cfg.general.state_db_path)

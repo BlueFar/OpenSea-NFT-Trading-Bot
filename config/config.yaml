@@ -150,6 +150,18 @@ simulation:
     step_pct: 5.0                   # Lower the limit by this many points at a time...
     every_hours: 24.0               # ...after this long held at the limit with no fill
     lowest_gap_pct: 25.0            # Never below this. After a sale it steps back up by step_pct.
+  strategy_c:                       # A third set of virtual offers on the same market data, with its own
+    enabled: true                   # Strategy C page and Buy List C. A, B and the first Buy List are unchanged.
+    min_item_usd: 25                # No offer while the item (the floor) is worth less than this...
+    min_item_usd_ethereum: 100      # ...or less than this on Ethereum mainnet (gas is about $10 a trade)
+    lower_after_days: 2             # Unsold this long: start listing lower each day (A waits 3 days)
+    proven_min_sales: 2             # Proven = at least this many profitable sales (A or C)...
+    proven_min_avg_usd: 10          # ...averaging at least this profit a sale, items at the minimum price or more.
+                                    # A proven collection stays in C on days it fails the daily rules (not on a
+                                    # lost blue tick, a listings jump or a big 1-day floor drop)
+    max_own_collections: 10         # Proven collections A no longer follows that C checks by itself (the only
+                                    # extra OpenSea calls C makes). 0 = C adds no OpenSea calls at all
+    auto_buy_list: true             # Put proven collections on Buy List C automatically
 
 # $50–$500 page and Buy List. The Buy List is what the trading bot (not built yet) will trade: only rows that
 # are switched on, and only while "Pause all" is off. Nothing here places an order.

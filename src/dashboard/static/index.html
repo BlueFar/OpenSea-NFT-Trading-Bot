@@ -47,6 +47,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h2l2.4 11.2a2 2 0 0 0 2 1.6h7.7a2 2 0 0 0 2-1.5L21 8H6"/><circle cx="10" cy="20" r="1.3"/><circle cx="17" cy="20" r="1.3"/></svg>
         Buy List
       </button>
+      <button data-page="stratc">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h2l2.4 11.2a2 2 0 0 0 2 1.6h7.7a2 2 0 0 0 2-1.5L21 8H6"/><path d="M15.5 10.5a2.5 2.5 0 1 0 0 3"/></svg>
+        Strategy C
+      </button>
       <button data-page="check">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
         Check a collection
@@ -244,6 +248,44 @@
       </form>
     </section>
 
+    <!-- STRATEGY C and BUY LIST C -->
+    <section class="page" id="page-stratc" aria-labelledby="h-stratc">
+      <div class="page-head">
+        <div>
+          <h1 id="h-stratc">Strategy C</h1>
+          <p id="cSub">A third set of virtual offers on the same market data. Strategies A and B and the first Buy List are not changed by it.</p>
+        </div>
+      </div>
+      <div id="cBanner"></div>
+      <p class="chart-note box-note" id="cMoneyNote"></p>
+      <div class="stats band-money" id="cMoney"><div class="loading">Loading…</div></div>
+      <div class="section-title"><h2>Buy List C</h2><span id="cBuySub"></span></div>
+      <div class="card buy-top" id="cBuyTop"></div>
+      <div class="fin-list" id="cBuyList"></div>
+      <form class="card search fin-add" id="cBuyAddForm" autocomplete="off">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        <input id="cBuyAddInput" type="text" placeholder="Add to Buy List C: OpenSea link or collection name" aria-label="OpenSea link or collection name to add to Buy List C">
+        <input id="cBuyAddNote" type="text" placeholder="Why (optional)" aria-label="Why you're adding it (optional)" class="fin-note-in">
+        <button class="btn primary" type="submit">Add</button>
+      </form>
+      <div class="card panel sim-stack">
+        <div class="section-title"><h2>Proven collections C keeps</h2><span id="cKeptSub"></span></div>
+        <div id="cKept"></div>
+      </div>
+      <div class="card panel sim-stack">
+        <div class="section-title"><h2>Open offers</h2><span id="cBidsSub"></span></div>
+        <div id="cBids"></div>
+      </div>
+      <div class="card panel sim-stack">
+        <div class="section-title"><h2>Held items</h2><span id="cHeldSub"></span></div>
+        <div id="cHeld"></div>
+      </div>
+      <div class="card panel sim-stack">
+        <div class="section-title"><h2>Completed sales</h2><span id="cTradesSub"></span></div>
+        <div id="cTrades"></div>
+      </div>
+    </section>
+
     <!-- CHECK -->
     <section class="page" id="page-check" aria-labelledby="h-check">
       <div class="page-head">
@@ -302,5 +344,6 @@
 <script src="/static/app.js"></script>
 <script src="/static/sim.js"></script>
 <script src="/static/band.js"></script>
+<script src="/static/stratc.js"></script>
 </body>
 </html>

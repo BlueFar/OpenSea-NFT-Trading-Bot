@@ -142,6 +142,23 @@ class StrategyBConfig(BaseModel):
     lowest_gap_pct: float = Field(25.0, ge=0)   # Never below this; after a sale it steps back up by step_pct
 
 
+class StrategyCConfig(BaseModel):
+    """
+    A third set of virtual offers on the same market data: only items worth enough to matter, faster selling, and
+    collections with a proven record kept even on days they fail the daily rules. It has its own Buy List C.
+    """
+    enabled: bool = False
+    min_item_usd: float = Field(25.0, ge=0)            # No offer while the floor is under this many dollars...
+    min_item_usd_ethereum: float = Field(100.0, ge=0)  # ...or under this on Ethereum mainnet (gas is ~$10 a trade)
+    lower_after_days: float = Field(2.0, ge=0)         # Unsold this long (in profit): start lowering the listing
+    proven_min_sales: int = Field(2, ge=1)             # Proven: at least this many profitable sales (A or C)...
+    proven_min_avg_usd: float = Field(10.0, ge=0)      # ...averaging at least this many dollars profit a sale,
+                                                       # counting only items bought at or above the minimum price
+    max_own_collections: int = Field(10, ge=0)         # Proven collections strategy A no longer watches that C
+                                                       # keeps checking itself (extra OpenSea calls). 0 = none
+    auto_buy_list: bool = True                         # Put proven collections on Buy List C automatically
+
+
 class ExitConfig(BaseModel):
     """How a bought item is sold when it doesn't sell at the normal price. Fully automatic: nothing asks the owner."""
     lower_after_days: float = Field(3.0, ge=0)        # Unsold this long (in profit): lower the listing every day...
@@ -171,6 +188,7 @@ class SimulationConfig(BaseModel):
     outbid_step_pct: float = Field(0.1, gt=0)            # Beat the best offer by this much (then rounded up)
     repeat: bool = True                                  # After selling, place a new offer
     strategy_b: StrategyBConfig = Field(default_factory=StrategyBConfig)
+    strategy_c: StrategyCConfig = Field(default_factory=StrategyCConfig)
     candidate_grace_hours: float = Field(24.0, ge=0)     # A candidate that stops passing keeps its offer this long
     exit: ExitConfig = Field(default_factory=ExitConfig)
 

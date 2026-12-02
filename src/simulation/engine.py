@@ -18,6 +18,7 @@ sales for each collection, then:
 
 Two strategies run side by side on the same market data (one set of OpenSea calls): A keeps the fixed
 min_profit_gap_pct limit; B starts there and lowers its limit step by step while it sits capped without a fill.
+A third, C (see strategy_c.py), skips cheap items, sells faster and keeps proven collections.
 Collections where we were outbid in the last day are checked more often, quiet ones less often.
 """
 import json
@@ -353,7 +354,7 @@ class MarketView:
 
 @dataclass
 class Book:
-    """One strategy's positions: A (fixed limit, the main results) or B (stepped-down limit)."""
+    """One strategy's positions: A (fixed limit, the main results), B (stepped-down limit) or C (strategy_c.py)."""
     strategy: str
     store: SimStore
 
@@ -365,6 +366,9 @@ class PaperTrader:
         self.config = config
         self.store = sim_store or SimStore(config.general.state_db_path)
         self.store_b = SimStore(self.store.db_path, strategy="B")
+        self._store_c: Optional[SimStore] = None
+        self._price_book = None
+        self._proven: Tuple[int, Dict[str, Dict[str, Any]]] = (0, {})
 
     @property
     def sim(self):
@@ -374,7 +378,84 @@ class PaperTrader:
         books = [Book("A", self.store)]
         if self.sim.strategy_b.enabled:
             books.append(Book("B", self.store_b))
+        if self.sim.strategy_c.enabled:
+            books.append(Book("C", self.store_c))
         return books
+
+    # ------------------------------------------------------------------
+    # Strategy C helpers
+    # ------------------------------------------------------------------
+    @property
+    def store_c(self) -> SimStore:
+        if self._store_c is None:  # created only once C is switched on, so its tables don't appear before
+            self._store_c = SimStore(self.store.db_path, strategy="C")
+        return self._store_c
+
+    def exit_for(self, book: Book):
+        """The exit settings a book sells with: C starts lowering its listing sooner."""
+        if book.strategy == "C":
+            return self.sim.exit.model_copy(update={"lower_after_days": self.sim.strategy_c.lower_after_days})
+        return self.sim.exit
+
+    def rate_now(self, currency: Optional[str]) -> Optional[float]:
+        """Today's dollar rate of a coin (the dashboard's prices: OpenSea's, else CoinGecko's), or None."""
+        from ..utils.prices import PriceBook, usd_rate
+        try:
+            if self._price_book is None:
+                self._price_book = PriceBook(self.state_store)
+            prices = {k: v["usd"] for k, v in self._price_book.prices().items() if isinstance(v.get("usd"), (int, float))}
+        except Exception:
+            logger.exception("Strategy C: couldn't read dollar prices")
+            return None
+        return usd_rate(currency, prices)
+
+    def _buy_c(self):
+        from .buylist import BuyListStore
+        return BuyListStore(self.store.db_path, table="buy_list_c", meta="buy_meta_c")
+
+    def _entry_rates(self, pairs) -> Dict[str, float]:
+        """Fixed dollar rates by "strategy:slug:entry_at", saving today's for a key seen the first time."""
+        from .buylist import BuyListStore
+        return BuyListStore(self.store.db_path).entry_rates(pairs)
+
+    def proven_c(self, now: Optional[int] = None, max_age: int = 600) -> Dict[str, Dict[str, Any]]:
+        """Strategy C's proven collections (see strategy_c.proven_collections), worked out every 10 minutes."""
+        from .strategy_c import compute_proven
+        now = int(now if now is not None else time.time())
+        at, cached = self._proven
+        if at and now - at < max_age:
+            return cached
+        found = compute_proven(self.store, self.store_c, self._entry_rates, self.rate_now, self.sim.strategy_c)
+        self._proven = (now, found)
+        return found
+
+    def kept_c(self, now: Optional[int] = None) -> List[str]:
+        """Proven collections C keeps (all A still checks, plus up to max_own_collections only C checks)."""
+        from .strategy_c import kept_collections
+        a_active = [p["slug"] for p in self.store.get_positions() if p["status"] in ACTIVE_STATUSES]
+        return kept_collections(self.proven_c(now), a_active, self.sim.strategy_c.max_own_collections)
+
+    def _fill_buy_list_c(self, now: int) -> None:
+        """Proven collections go on Buy List C (once; one taken off by hand stays off)."""
+        from .strategy_c import c_settings
+        c = self.sim.strategy_c
+        if not c.auto_buy_list:
+            return
+        proven = self.proven_c(now)
+        if not proven:
+            return
+        buy = self._buy_c()
+        have, dismissed = set(buy.slugs()), buy.dismissed()
+        discount = self.config.trade_model.target_sale_discount_from_floor_pct
+        for slug, info in proven.items():
+            if slug in have or slug in dismissed:
+                continue
+            pos = self.store_c.get_position(slug) or self.store.get_position(slug) or {}
+            note = (f"Added automatically: {info['wins']} profitable of {info['sales']} sales, "
+                    f"${info['avg_usd']:,.0f} a sale on average (strategy A or C).")
+            # Not marked "ready when added": the page's checklist (price, sales this week) judges that live
+            buy.add(slug, c_settings(self.sim, discount), pos.get("floor"), pos.get("currency"), False, note=note,
+                    added_by="auto")
 
     def gap_for(self, book: Book, p: Dict[str, Any]) -> float:
         """The profit limit this offer works to: fixed for A, B's own (stepped-down) one for B."""
@@ -417,6 +498,11 @@ class PaperTrader:
         for book in self.books():
             self._seed_book(book, final, passing, rules, now)
         self._final_trials(final, passing, failing, now)
+        if self.sim.strategy_c.enabled:
+            try:
+                self._fill_buy_list_c(now)
+            except Exception:  # Buy List C must never stop the simulation
+                logger.exception("Strategy C: couldn't update Buy List C")
 
     def _seed_book(self, book: Book, final, passing, rules: Optional[Dict[str, Optional[str]]] = None,
                    now: Optional[int] = None) -> None:
@@ -440,6 +526,9 @@ class PaperTrader:
                                        note="Strategy B: the first offer goes in at the next check.")
                     if a["status"] == "stopped" and not a.get("auto_stopped"):
                         store.set_status(a["slug"], "stop", note="Stopped, like strategy A.")
+        kept: List[str] = []
+        if book.strategy == "C":
+            kept = self._seed_c(store, rules, keep)
         if not self.sim.include_candidates:
             return
         for slug in sorted(passing):
@@ -457,8 +546,10 @@ class PaperTrader:
                     "start", "Back on the Candidates list within the grace period: the offer carries on."))
         for pos in store.get_positions():
             slug = pos["slug"]
-            if pos.get("source") != "candidate" or slug in passing or slug in keep:
+            if pos.get("source") not in ("candidate", "proven") or slug in passing or slug in keep:
                 continue
+            if slug in kept and rules.get(slug) not in SERIOUS_RULES:
+                continue  # strategy C: a proven collection stays through a bad day
             if pos["status"] == "holding":
                 if not pos.get("leaving"):
                     store.set_fields(slug, leaving=1, event=(
@@ -480,6 +571,36 @@ class PaperTrader:
                 elif now - pos["dropped_at"] >= grace:
                     store.auto_remove(slug, f"Still off the Candidates list after {self.sim.candidate_grace_hours:g} "
                                             f"hours: removed from the simulation.")
+
+    def _seed_c(self, store: SimStore, rules: Dict[str, Optional[str]], keep: set) -> List[str]:
+        """
+        Strategy C follows A's collections (like B) and also keeps its proven ones: a proven collection that left
+        is brought back, unless it was removed by hand. Returns the proven collections C keeps.
+        """
+        try:
+            kept = self.kept_c()
+        except Exception:
+            logger.exception("Strategy C: couldn't work out the proven collections")
+            return []
+        for a in self.store.get_positions():
+            if store.get_position(a["slug"]) is None:
+                store.add_position(a["slug"], source=a.get("source") or "manual",
+                                   note="Strategy C: the first offer goes in at the next check.")
+                if a["status"] == "stopped" and not a.get("auto_stopped"):
+                    store.set_status(a["slug"], "stop", note="Stopped, like strategy A.")
+        for slug in kept:
+            if rules.get(slug) in SERIOUS_RULES:
+                continue
+            pos = store.get_position(slug)
+            if pos is None:
+                store.add_position(slug, source="proven", note="Proven in the simulation (2+ profitable sales worth "
+                                   "the minimum price): strategy C keeps it. The first offer goes in at the next check.")
+            elif pos["status"] == "removed" and pos.get("auto_stopped"):
+                store.set_status(slug, "start", note="Proven in the simulation: strategy C brings it back.")
+            elif pos.get("leaving") or pos.get("dropped_at"):
+                store.set_fields(slug, leaving=0, dropped_at=None, event=(
+                    "start", "Proven in the simulation: strategy C keeps it although it failed today's rules."))
+        return kept
 
     def _final_trials(self, final, passing, failing, now: int) -> None:
         discount = self.config.trade_model.target_sale_discount_from_floor_pct
@@ -544,7 +665,9 @@ class PaperTrader:
         for slug, items in groups.items():
             if not keep_running():
                 break
-            if only_due and not any(self.is_due(pos, now) for _, pos in items):
+            # Strategy C rides along with A and B's checks, so it adds no calls on a collection they also check
+            lead = [pos for book, pos in items if book.strategy != "C"] or [pos for _, pos in items]
+            if only_due and not any(self.is_due(pos, now) for pos in lead):
                 continue
             market = MarketView(self.provider, slug)
             # The one with the oldest sales check first, so a single sales download covers both
@@ -649,7 +772,8 @@ class PaperTrader:
 
         p["note"] = None  # only a problem is kept here; a check that gets this far has none
         cooling = pos["status"] == "bidding" and (pos.get("cool_off_until") or 0) > now
-        if pos["status"] == "bidding" and pos.get("last_tick_at") and not cooling:
+        no_offer = book.strategy == "C" and pos.get("bid_state") == "too_cheap"  # C had no offer up
+        if pos["status"] == "bidding" and pos.get("last_tick_at") and not cooling and not no_offer:
             # Time with an offer up since the last check (the track record's fills per week of bidding)
             p["bid_seconds"] = (p.get("bid_seconds") or 0) + min(now - pos["last_tick_at"], MAX_CHECK_GAP_SECONDS)
 
@@ -687,10 +811,13 @@ class PaperTrader:
             if p.get("cool_off_until"):
                 p["cool_off_until"] = None
                 say("start", "Cool-off after the stop-loss is over: bidding again.")
-            top_offer = market.top_offer(cur, groups)
-            top = top_offer.price_value if top_offer else None
-            self._update_bid(book, p, top, floor, costs, now, say)
-            ticks.append((slug, now, p["round"], "bidding", p["bid"], top, floor, None))
+            if book.strategy == "C" and self._too_cheap(p, floor, now, say):
+                ticks.append((slug, now, p["round"], "cheap", None, None, floor, None))
+            else:
+                top_offer = market.top_offer(cur, groups)
+                top = top_offer.price_value if top_offer else None
+                self._update_bid(book, p, top, floor, costs, now, say)
+                ticks.append((slug, now, p["round"], "bidding", p["bid"], top, floor, None))
         elif p["status"] == "holding":
             self._hold(book, p, floor, costs, groups, market, now, pending, ticks, trades, say)
         p["last_tick_at"] = now
@@ -707,7 +834,7 @@ class PaperTrader:
         at a loss, a step lower each day down to the lowest step, and the best offer is taken once it is within
         reach of our listing.
         """
-        ex, tm = self.sim.exit, self.config.trade_model
+        ex, tm = self.exit_for(book), self.config.trade_model
         slug, cur, entry = p["slug"], p["currency"], p["entry_price"]
         be = break_even_ask(entry, costs)
         prev, last = p.get("ask"), p.get("last_tick_at") or now
@@ -857,6 +984,8 @@ class PaperTrader:
                     p.update({"status": "holding", "entry_price": t["bid"], "entry_at": ev.event_timestamp,
                               "entry_tx": ev.transaction, "entry_token": ev.token_id, "ask": None, "listed_at": None,
                               "entry_metrics": self._bot_metrics(slug), **EXIT_FIELDS})
+                    if book.strategy == "C":
+                        self._fix_rate_c(slug, ev.event_timestamp, cur)
                     say("filled", f"Offer filled: bought #{ev.token_id or '?'} for {fmt_price(t['bid'], cur)}. "
                                   f"A seller sold one for {fmt_price(price, cur)}, less than our offer, "
                                   f"so ours would have been taken.")
@@ -994,6 +1123,36 @@ class PaperTrader:
         else:
             p.update({"status": "stopped", "entry_price": None, "entry_at": None, "entry_tx": None,
                       "entry_token": None, "ask": None, "listed_at": None, "entry_metrics": None})
+
+    def _too_cheap(self, p: Dict[str, Any], floor: Optional[float], now: int, say) -> bool:
+        """
+        Strategy C: True (and no offer) while the item is worth less than C's minimum, or has no dollar price.
+        No floor this check: False, and the offer is left to the usual no-floor handling.
+        """
+        from .strategy_c import min_item_usd
+        if not floor:
+            return False
+        cur, rate = p["currency"], self.rate_now(p["currency"])
+        least = min_item_usd(self.sim.strategy_c, p.get("chain"))
+        usd = floor * rate if rate else None
+        if usd is not None and usd >= least:
+            return False
+        if p.get("bid_state") != "too_cheap":
+            why = (f"the floor ({fmt_price(floor, cur)}, about ${usd:,.2f}) is under strategy C's ${least:,.0f} "
+                   f"minimum" if usd is not None else f"there's no dollar price for {cur} right now")
+            say("cheap", f"No offer: {why}. It bids again once the item is worth enough.")
+        if p.get("round_started_at") is None:
+            p["round_started_at"] = now
+        p.update({"bid": None, "bid_state": "too_cheap", "competitor_top": None, "max_bid": None,
+                  "floor": floor})
+        return True
+
+    def _fix_rate_c(self, slug: str, entry_at: int, currency: str) -> None:
+        """Saves the coin's dollar rate when C buys an item, so its dollar results don't move with the coin."""
+        try:
+            self._entry_rates([(f"C:{slug}:{int(entry_at)}", self.rate_now(currency))])
+        except Exception:
+            logger.exception("Strategy C: couldn't save the dollar rate for %s", slug)
 
     def _update_bid(self, book: Book, p: Dict[str, Any], top: Optional[float], floor: Optional[float],
                     costs: Costs, now: int, say) -> None:

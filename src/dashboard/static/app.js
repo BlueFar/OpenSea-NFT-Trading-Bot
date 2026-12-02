@@ -191,6 +191,7 @@
     if (page === "band" && window.BandPage) window.BandPage.load();
     if (page === "buy" && window.BandPage) window.BandPage.loadBuy();
     if (page === "final" && window.BandPage) window.BandPage.loadFinalMoney();
+    if (page === "stratc" && window.StratC) window.StratC.load();
   }
   document.querySelectorAll(".nav button").forEach(function (b) { b.addEventListener("click", function () { go(b.getAttribute("data-page")); }); });
 
@@ -1055,6 +1056,7 @@
     if (page === "band" && window.BandPage) window.BandPage.load();
     if (page === "buy" && window.BandPage) window.BandPage.loadBuy();
     if (page === "final" && window.BandPage) window.BandPage.loadFinalMoney();
+    if (page === "stratc" && window.StratC) window.StratC.load();
   }
   // Shared with sim.js (the Simulation page)
   window.NFTM = { api: api, post: post, esc: esc, isNum: isNum, fmt: fmt, int: int, money: money, moneyText: moneyText,

@@ -31,8 +31,8 @@ EXIT_FIELDS = {"market_floor": None, "under_since": None, "above_since": None, "
 # Longest gap between two checks counted as time spent bidding (the bot may have been off)
 MAX_CHECK_GAP_SECONDS = 3600
 # Strategy A (the rules shown on the dashboard) keeps the original sim_ tables; strategy B, a second set of
-# virtual offers judged on the same market data, has its own copy under simb_.
-STRATEGY_PREFIX = {"A": "sim_", "B": "simb_"}
+# virtual offers judged on the same market data, has its own copy under simb_, and strategy C under simc_.
+STRATEGY_PREFIX = {"A": "sim_", "B": "simb_", "C": "simc_"}
 
 
 class SimStore:

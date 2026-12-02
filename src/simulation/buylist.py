@@ -26,12 +26,14 @@ DAY = 86400.0
 class BuyListStore:
     """The Buy List and the fixed dollar prices of bought items, in the bot's own SQLite file."""
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, table: str = "buy_list", meta: str = "buy_meta"):
+        """table/meta: buy_list and buy_meta for the Buy List; buy_list_c and buy_meta_c for Buy List C."""
         self.db_path = db_path
+        self.T, self.M = table, meta
         with self._conn() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS buy_list (
+            conn.execute(f"""
+                CREATE TABLE IF NOT EXISTS {self.T} (
                     slug TEXT PRIMARY KEY, added_at INTEGER, added_by TEXT, note TEXT,
                     enabled INTEGER DEFAULT 1,
                     settings TEXT,        -- the simulation's trading settings when it was added (JSON)
@@ -39,7 +41,7 @@ class BuyListStore:
                     ready_at_add INTEGER  -- 1 if every readiness check passed when it was added
                 )
             """)
-            conn.execute("CREATE TABLE IF NOT EXISTS buy_meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute(f"CREATE TABLE IF NOT EXISTS {self.M} (key TEXT PRIMARY KEY, value TEXT)")
             # Dollar price of the coin when an item was bought: key = "A:slug:entry_at"
             conn.execute("CREATE TABLE IF NOT EXISTS usd_at_entry (key TEXT PRIMARY KEY, rate REAL, at INTEGER)")
             conn.commit()
@@ -52,7 +54,7 @@ class BuyListStore:
 
     def get_items(self) -> List[Dict[str, Any]]:
         with self._conn() as conn:
-            rows = conn.execute(f"SELECT {', '.join(self.COLS)} FROM buy_list ORDER BY added_at, slug").fetchall()
+            rows = conn.execute(f"SELECT {', '.join(self.COLS)} FROM {self.T} ORDER BY added_at, slug").fetchall()
         out = []
         for r in rows:
             d = dict(zip(self.COLS, r))
@@ -72,7 +74,7 @@ class BuyListStore:
             ready: bool, note: str = "", added_by: str = "you") -> bool:
         with self._conn() as conn:
             cur = conn.execute(
-                "INSERT OR IGNORE INTO buy_list (slug, added_at, added_by, note, enabled, settings, floor_at_add, "
+                f"INSERT OR IGNORE INTO {self.T} (slug, added_at, added_by, note, enabled, settings, floor_at_add, "
                 "currency, ready_at_add) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)",
                 (slug, int(time.time()), added_by, note or "", json.dumps(settings, sort_keys=True), floor, currency,
                  1 if ready else 0))
@@ -81,25 +83,40 @@ class BuyListStore:
 
     def remove(self, slug: str) -> bool:
         with self._conn() as conn:
-            cur = conn.execute("DELETE FROM buy_list WHERE slug=?", (slug,))
+            cur = conn.execute(f"DELETE FROM {self.T} WHERE slug=?", (slug,))
             conn.commit()
             return cur.rowcount == 1
 
     def set_enabled(self, slug: str, enabled: bool) -> bool:
         with self._conn() as conn:
-            cur = conn.execute("UPDATE buy_list SET enabled=? WHERE slug=?", (1 if enabled else 0, slug))
+            cur = conn.execute(f"UPDATE {self.T} SET enabled=? WHERE slug=?", (1 if enabled else 0, slug))
             conn.commit()
             return cur.rowcount == 1
 
     def paused_all(self) -> bool:
         with self._conn() as conn:
-            r = conn.execute("SELECT value FROM buy_meta WHERE key='paused_all'").fetchone()
+            r = conn.execute(f"SELECT value FROM {self.M} WHERE key='paused_all'").fetchone()
         return bool(r and r[0] == "1")
 
     def set_paused_all(self, paused: bool) -> None:
         with self._conn() as conn:
-            conn.execute("INSERT OR REPLACE INTO buy_meta (key, value) VALUES ('paused_all', ?)", ("1" if paused else "0",))
+            conn.execute(f"INSERT OR REPLACE INTO {self.M} (key, value) VALUES ('paused_all', ?)", ("1" if paused else "0",))
             conn.commit()
+
+    def dismiss(self, slug: str, dismissed: bool = True) -> None:
+        """Buy List C: a collection taken off by hand is not put back automatically (until added by hand)."""
+        with self._conn() as conn:
+            if dismissed:
+                conn.execute(f"INSERT OR REPLACE INTO {self.M} (key, value) VALUES (?, ?)",
+                             ("dismissed:" + slug, str(int(time.time()))))
+            else:
+                conn.execute(f"DELETE FROM {self.M} WHERE key=?", ("dismissed:" + slug,))
+            conn.commit()
+
+    def dismissed(self) -> set:
+        with self._conn() as conn:
+            return {k[len("dismissed:"):] for (k,) in conn.execute(
+                f"SELECT key FROM {self.M} WHERE key LIKE 'dismissed:%'")}
 
     def tradable(self) -> List[str]:
         """What the trading bot may trade: rows switched on, and nothing while pause all is on."""
@@ -322,7 +339,8 @@ def in_band(usd: Optional[float], cfg) -> bool:
 
 def build_band(positions: List[Dict[str, Any]], trades: List[Dict[str, Any]], rate_now, entry_rates: Dict[str, float],
                facts: Dict[str, Dict[str, Any]], final: Iterable[str], buy: Iterable[str], cfg, exit_discount_pct: float,
-               now: int, ready_cfg=None, since: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+               now: int, ready_cfg=None, since: Optional[Dict[str, int]] = None, strategy: str = "A",
+               ready_fn=None) -> Dict[str, Any]:
     """
     Everything the $50-$500 page shows, in dollars. positions/trades: strategy A. rate_now(currency) -> today's
     dollar rate or None. entry_rates: fixed rates by entry_key(). ready_cfg: the readiness rules when cfg's
@@ -330,6 +348,8 @@ def build_band(positions: List[Dict[str, Any]], trades: List[Dict[str, Any]], ra
     since: slug -> when it joined the Final list or Buy List. Given, the money boxes and the held and sold lists
     count only items bought at or after that time, so a list's results start when the collection joined it.
     Open offers are live, so they always count. The ready checklist still uses the whole simulation record.
+    strategy: whose positions and trades these are (the key of their fixed dollar rates). ready_fn(slug, pos,
+    trades, offer_usd): the checklist to show instead of readiness() (strategy C's page).
     """
     final, buy = set(final), set(buy)
     by_slug: Dict[str, List[Dict[str, Any]]] = {}
@@ -340,7 +360,7 @@ def build_band(positions: List[Dict[str, Any]], trades: List[Dict[str, Any]], ra
         return since is not None and (entry_at or 0) < (since.get(slug) or 0)
 
     def fixed(slug, entry_at, cur):
-        r = entry_rates.get(entry_key("A", slug, entry_at))
+        r = entry_rates.get(entry_key(strategy, slug, entry_at))
         return r if r else rate_now(cur)
 
     bids, held, done = [], [], []
@@ -432,8 +452,9 @@ def build_band(positions: List[Dict[str, Any]], trades: List[Dict[str, Any]], ra
         fills = len(ts) + (1 if any(h["slug"] == s for h in held) else 0)
         offer_usd = next((b["bid_usd"] for b in bids if b["slug"] == s), None) or \
             next((h["cost_usd"] for h in held if h["slug"] == s), None) or (ts[0]["cost_usd"] if ts else None)
-        ready = readiness(p or None, by_slug.get(s, []), s in final, facts.get(s), offer_usd, p.get("chain"),
-                          ready_cfg or cfg, slug=s)
+        ready = ready_fn(s, p or None, by_slug.get(s, []), offer_usd) if ready_fn else \
+            readiness(p or None, by_slug.get(s, []), s in final, facts.get(s), offer_usd, p.get("chain"),
+                      ready_cfg or cfg, slug=s)
         score.append({"slug": s, "name": names.get(s, s), "image": p.get("image"), "chain": p.get("chain"),
                       "rounds": len(ts), "wins": sum(1 for t in ts if t["net_usd"] > 0),
                       "profit_usd": sum(t["net_usd"] for t in ts),

@@ -20,6 +20,7 @@ from ..simulation.engine import check_interval, closing_trade, describe_position
 from ..simulation.buylist import (BuyListStore, bot_settings, build_band, buy_warnings, entry_key, held_value,
                                   market_facts, readiness)
 from ..simulation.record import track_record
+from ..simulation.strategy_c import c_settings, compute_proven, kept_collections, readiness_c
 from ..simulation.store import SimStore
 from ..runtime.control import BotProcessManager, PID_FILE, LOG_FILE, WORKSPACE_ROOT  # noqa: F401 (re-exported)
 from ..utils.logging import setup_logger
@@ -37,6 +38,7 @@ STATIC_FILES = {
     "/static/app.js": ("app.js", "application/javascript; charset=utf-8"),
     "/static/sim.js": ("sim.js", "application/javascript; charset=utf-8"),
     "/static/band.js": ("band.js", "application/javascript; charset=utf-8"),
+    "/static/stratc.js": ("stratc.js", "application/javascript; charset=utf-8"),
 }
 
 # Rule key -> (config attribute holding the limit, or None for yes/no rules)
@@ -191,6 +193,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/final": lambda: self._handle_get_final(),
             "/api/band": lambda: self._handle_get_band(query),
             "/api/buylist": lambda: self._handle_get_buylist(),
+            "/api/strategy_c": lambda: self._handle_get_strategy_c(),
         }
         if path in routes:
             routes[path]()
@@ -216,6 +219,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._handle_final_action(path.rsplit("/", 1)[-1])
         elif path.startswith("/api/buylist/"):
             self._handle_buylist_action(path.rsplit("/", 1)[-1])
+        elif path.startswith("/api/buylist_c/"):
+            self._handle_buylist_c_action(path.rsplit("/", 1)[-1])
         else:
             self._send_text("Not Found", status=404)
 
@@ -733,6 +738,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             store = type(self).sim_store_b = SimStore(self.state_store.db_path, strategy="B")
         return store
 
+    def _sim_store_c(self) -> SimStore:
+        """Strategy C's positions (cheap items skipped, faster selling, proven collections kept)."""
+        store = getattr(type(self), "sim_store_c", None)
+        if store is None or store.db_path != self.state_store.db_path:
+            store = type(self).sim_store_c = SimStore(self.state_store.db_path, strategy="C")
+        return store
+
     def _sim_config(self) -> BotConfig:
         try:
             return load_config(self.config_path)
@@ -923,7 +935,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if store.get_position(slug) is None and not self._collection_exists(slug):
             return
         store.add_final(slug, added_by="you", note=str(body.get("note") or "")[:500])
-        stores = [store] + ([self._sim_store_b()] if self._sim_config().simulation.strategy_b.enabled else [])
+        sim_cfg = self._sim_config().simulation
+        stores = [store] + ([self._sim_store_b()] if sim_cfg.strategy_b.enabled else []) \
+            + ([self._sim_store_c()] if sim_cfg.strategy_c.enabled else [])
         for st in stores:
             pos = st.get_position(slug)
             if pos is None:
@@ -965,6 +979,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         store, cfg = self._sim_store(), self._sim_config()
         store_b = self._sim_store_b() if cfg.simulation.strategy_b.enabled else None
+        store_c = self._sim_store_c() if cfg.simulation.strategy_c.enabled else None
         if action == "add":
             existing = store.get_position(slug)
             if existing and existing["status"] != "removed":
@@ -973,8 +988,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             if not self._collection_exists(slug):
                 return
             store.add_position(slug)
-            if store_b is not None:
-                store_b.add_position(slug)
+            for other in (store_b, store_c):
+                if other is not None:
+                    other.add_position(slug)
             self._send_json({"success": True, "position": store.get_position(slug)})
             return
         pos = store.get_position(slug)
@@ -988,9 +1004,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return closing_trade(p, discount) if action == "remove" and p["entry_price"] is not None else None
 
         result = store.set_status(slug, action, closing_trade=closing_for(pos))
-        pos_b = store_b.get_position(slug) if store_b is not None else None
-        if pos_b is not None and pos_b["status"] != "removed":
-            store_b.set_status(slug, action, closing_trade=closing_for(pos_b))  # both strategies follow the button
+        for other in (store_b, store_c):  # every strategy follows the button
+            pos_o = other.get_position(slug) if other is not None else None
+            if pos_o is not None and pos_o["status"] != "removed":
+                other.set_status(slug, action, closing_trade=closing_for(pos_o))
         self._send_json({"success": True, "position": result})
 
     # ------------------------------------------------------------------
@@ -1010,11 +1027,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         prices = {k: v["usd"] for k, v in book.prices().items() if isinstance(v.get("usd"), (int, float))}
         return lambda cur: usd_rate(cur, prices)
 
-    def _fixed_rates(self, positions, trades, rate_now) -> Dict[str, float]:
+    def _fixed_rates(self, positions, trades, rate_now, strategy: str = "A") -> Dict[str, float]:
         """Dollar rate at about the time each item was bought (saved the first time it is seen)."""
-        pairs = [(entry_key("A", p["slug"], p["entry_at"]), rate_now(p.get("currency")))
+        pairs = [(entry_key(strategy, p["slug"], p["entry_at"]), rate_now(p.get("currency")))
                  for p in positions if p.get("entry_price") is not None and p.get("entry_at")]
-        pairs += [(entry_key("A", t["slug"], t["entry_at"]), rate_now(t.get("currency")))
+        pairs += [(entry_key(strategy, t["slug"], t["entry_at"]), rate_now(t.get("currency")))
                   for t in trades if t.get("entry_at")]
         return self._buy_store().entry_rates(pairs)
 
@@ -1163,6 +1180,162 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         buy.add(slug, bot_settings(cfg.simulation, discount), (pos or {}).get("floor"), (pos or {}).get("currency"),
                 r["ready"]["ready"], note=str(body.get("note") or "")[:500])
         self._send_json({"success": True, "ready": r["ready"]})
+
+    # ------------------------------------------------------------------
+    # Strategy C page and Buy List C
+    # ------------------------------------------------------------------
+    def _buy_store_c(self) -> BuyListStore:
+        store = getattr(type(self), "buy_store_c", None)
+        if store is None or store.db_path != self.state_store.db_path:
+            store = type(self).buy_store_c = BuyListStore(self.state_store.db_path, table="buy_list_c",
+                                                          meta="buy_meta_c")
+        return store
+
+    def _proven_c(self, cfg, rate_now) -> Dict[str, Dict[str, Any]]:
+        return compute_proven(self._sim_store(), self._sim_store_c(), self._buy_store().entry_rates, rate_now,
+                              cfg.simulation.strategy_c)
+
+    @staticmethod
+    def _item_usd(pos: Optional[Dict[str, Any]], rate_now, rates: Dict[str, float]) -> Optional[float]:
+        """What one item is worth in dollars: what C paid for a held one, else today's floor."""
+        if not pos:
+            return None
+        cur = pos.get("currency")
+        if pos.get("entry_price") is not None and pos.get("entry_at"):
+            r = rates.get(entry_key("C", pos["slug"], pos["entry_at"])) or rate_now(cur)
+            return pos["entry_price"] * r if r else None
+        r = rate_now(cur)
+        return pos["floor"] * r if pos.get("floor") and r else None
+
+    def _handle_get_strategy_c(self):
+        import time
+        now = int(time.time())
+        cfg = self._sim_config()
+        sim, c = cfg.simulation, cfg.simulation.strategy_c
+        if not c.enabled:
+            self._send_json({"enabled": False})
+            return
+        store, store_c, buy = self._sim_store(), self._sim_store_c(), self._buy_store_c()
+        discount = cfg.trade_model.target_sale_discount_from_floor_pct
+        rate_now = self._rate_now()
+        positions = store_c.get_positions(include_removed=True)
+        trades = store_c.get_trades(limit=10000)
+        rates = self._fixed_rates(positions, trades, rate_now, strategy="C")
+        slugs = {p["slug"] for p in positions} | {t["slug"] for t in trades} | set(buy.slugs())
+        facts = market_facts(self.state_store.db_path, slugs)
+        proven = self._proven_c(cfg, rate_now)
+        a_active = [p["slug"] for p in store.get_positions() if p["status"] in ("bidding", "holding")]
+        kept = kept_collections(proven, a_active, c.max_own_collections)
+        pos_by = {p["slug"]: p for p in positions}
+
+        def ready_fn(slug, pos, _trades, _offer_usd):
+            return readiness_c(slug, pos, proven.get(slug), facts.get(slug), self._item_usd(pos, rate_now, rates),
+                               c, cfg.buy_list.ready)
+
+        band_cfg = cfg.buy_list.model_copy(update={"band_min_usd": 0.0, "band_max_usd": float("inf")})
+        final = [f["slug"] for f in store.get_final_list()]
+        out = build_band(positions, trades, rate_now, rates, facts, final, buy.slugs(), band_cfg, discount, now,
+                         strategy="C", ready_fn=ready_fn)
+        out["band"]["max_usd"] = None  # any price (JSON has no Infinity)
+        # Collections skipped as too cheap are shown as a count, not as offers
+        out["too_cheap"] = sum(1 for p in positions if p["status"] == "bidding" and p.get("bid_state") == "too_cheap")
+        out["bidding"] = sum(1 for p in positions if p["status"] == "bidding")
+        out["kept"] = [{"slug": s, "name": (pos_by.get(s) or {}).get("name") or s, "own": s not in a_active,
+                        **proven[s]} for s in kept]
+        last = store_c.get_last_events()
+        items = []
+        for it in buy.get_items():
+            slug = it["slug"]
+            pos = pos_by.get(slug)
+            if pos and pos["status"] == "removed":
+                pos = None
+            ts = [t for t in trades if t["slug"] == slug]
+            ready = ready_fn(slug, pos, ts, None)
+            cur = (pos or {}).get("currency") or it.get("currency")
+            rn = rate_now(cur)
+            held = pos is not None and pos.get("entry_price") is not None
+            hv = held_value(pos, facts.get(slug), discount) if held else None
+            if held:
+                suggest = {"action": "sell", "price": pos.get("ask") or (pos["floor"] * (1 - discount / 100.0)
+                                                                         if pos.get("floor") else None)}
+            elif pos and pos.get("status") == "bidding" and pos.get("bid"):
+                suggest = {"action": "offer", "price": pos["bid"]}
+            elif pos and pos.get("bid_state") == "too_cheap":
+                suggest = {"action": "too_cheap", "price": None}
+            else:
+                suggest = {"action": None, "price": None}
+            suggest["usd"] = suggest["price"] * rn if suggest["price"] and rn else None
+            sold = [t for t in ts if t.get("how") in ("sold", "stoploss", "stoploss_offer")]
+            usd_rates = [rates.get(entry_key("C", slug, t.get("entry_at"))) or rn for t in sold]
+            realised_usd = sum((t.get("net") or 0) * r for t, r in zip(sold, usd_rates)) \
+                if all(usd_rates) else None
+            items.append({
+                **it,
+                "name": (pos or {}).get("name") or slug, "image": (pos or {}).get("image"),
+                "chain": (pos or {}).get("chain"), "currency": cur, "status": (pos or {}).get("status"),
+                "floor": (pos or {}).get("floor"), "held_value": hv, "suggest": suggest,
+                "rounds": len(sold), "wins": sum(1 for t in sold if (t.get("net") or 0) > 0),
+                "realised_usd": realised_usd if sold else None, "proven": proven.get(slug),
+                "sales_7d": (facts.get(slug) or {}).get("sales_7d"), "ready": ready,
+                "warnings": buy_warnings(it, pos, ts, ready, cfg.buy_list, now), "last_event": last.get(slug),
+            })
+        out["buy"] = {"items": items, "paused_all": buy.paused_all(), "tradable": buy.tradable()}
+        out["settings"] = {"min_item_usd": c.min_item_usd, "min_item_usd_ethereum": c.min_item_usd_ethereum,
+                           "lower_after_days": c.lower_after_days, "a_lower_after_days": sim.exit.lower_after_days,
+                           "proven_min_sales": c.proven_min_sales, "proven_min_avg_usd": c.proven_min_avg_usd,
+                           "max_own_collections": c.max_own_collections, "auto_buy_list": c.auto_buy_list,
+                           "min_profit_gap_pct": sim.min_profit_gap_pct}
+        out["enabled"] = True
+        out["exit_discount_pct"] = discount
+        self._send_json(out)
+
+    def _handle_buylist_c_action(self, action: str):
+        if action not in ("add", "remove", "enable", "pause_all"):
+            self._send_json({"error": "Unknown action"}, status=404)
+            return
+        body = self._read_json_body()
+        buy = self._buy_store_c()
+        if action == "pause_all":
+            buy.set_paused_all(bool(body.get("paused")))
+            self.state_store.log_event("buy_list", "Buy List C: all trading paused." if body.get("paused")
+                                       else "Buy List C: pause all switched off.")
+            self._send_json({"success": True, "paused_all": buy.paused_all()})
+            return
+        slug = self._slug_from(body.get("slug"))
+        if not slug:
+            self._send_json({"error": "Enter an OpenSea collection link or name."}, status=400)
+            return
+        if action == "remove":
+            if not buy.remove(slug):
+                self._send_json({"error": "That collection isn't on Buy List C."}, status=404)
+                return
+            buy.dismiss(slug)  # not put back automatically
+            self._send_json({"success": True})
+            return
+        if action == "enable":
+            if not buy.set_enabled(slug, bool(body.get("enabled"))):
+                self._send_json({"error": "That collection isn't on Buy List C."}, status=404)
+                return
+            self._send_json({"success": True})
+            return
+        if slug in buy.slugs():
+            self._send_json({"error": "That collection is already on Buy List C."}, status=409)
+            return
+        cfg = self._sim_config()
+        store_c = self._sim_store_c()
+        pos = store_c.get_position(slug) or self._sim_store().get_position(slug)
+        if pos is None and not self._collection_exists(slug):
+            return
+        rate_now = self._rate_now()
+        proven = self._proven_c(cfg, rate_now)
+        facts = market_facts(self.state_store.db_path, [slug]).get(slug)
+        ready = readiness_c(slug, pos, proven.get(slug), facts, self._item_usd(pos, rate_now, {}),
+                            cfg.simulation.strategy_c, cfg.buy_list.ready)
+        discount = cfg.trade_model.target_sale_discount_from_floor_pct
+        buy.dismiss(slug, False)
+        buy.add(slug, c_settings(cfg.simulation, discount), (pos or {}).get("floor"), (pos or {}).get("currency"),
+                ready["ready"], note=str(body.get("note") or "")[:500])
+        self._send_json({"success": True, "ready": ready})
 
     # ------------------------------------------------------------------
     # Logs
