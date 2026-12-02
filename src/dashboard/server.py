@@ -21,7 +21,7 @@ from ..simulation.buylist import (BuyListStore, bot_settings, build_band, buy_wa
                                   market_facts, readiness)
 from ..simulation.record import track_record
 from ..simulation.store import SALE_KINDS, SimStore
-from ..simulation.strategy_c import (REMOVED_BY_YOU, STATE_LEFT, STATE_PROVEN, CListStore, collection_of, lane_no,
+from ..simulation.strategy_c import (DOLLAR_COINS, REMOVED_BY_YOU, STATE_LEFT, STATE_PROVEN, CListStore, collection_of, lane_no,
                                      min_item_usd, reference_price, same_coin, usd_of)
 from ..runtime.control import BotProcessManager, PID_FILE, LOG_FILE, WORKSPACE_ROOT  # noqa: F401 (re-exported)
 from ..utils.logging import setup_logger
@@ -1159,7 +1159,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         store, clist = self._sim_store_c(), self._clist()
         discount = cfg.trade_model.target_sale_discount_from_floor_pct
-        rate_now = self._rate_now()
+        book_rate = self._rate_now()
+
+        def rate_now(cur):
+            return 1.0 if (cur or "").strip().upper() in DOLLAR_COINS else book_rate(cur)
         max_pct = cfg.filters.trading_frequency.floor_sale_max_pct
         positions = store.get_positions(include_removed=True)
         trades = store.get_trades(limit=100000)

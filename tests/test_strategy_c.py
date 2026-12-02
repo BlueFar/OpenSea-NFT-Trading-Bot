@@ -456,3 +456,33 @@ def test_first_list_waits_for_dollar_prices(tmp_path):
     trader.seed(t0 + 1200)
     assert [i["slug"] for i in trader.clist.items()] == ["kongz"]
     assert trader.clist.meta("seeded") == str(t0 + 900)
+
+
+def test_dollar_prices_never_wait_and_fall_back_to_saved_rates(tmp_path):
+    import threading
+    m = FakeMarket()
+    trader, _ = _trader(tmp_path, m)
+    t0 = int(time.time()) - 20000
+    trader.tick(now=t0)                                  # A has a kongz position, priced in ETH
+    release, calls = threading.Event(), []
+
+    def slow(symbols):
+        calls.append(1)
+        release.wait(5)
+        return {"ETH": 2100.0}
+    trader._rate_fetcher = slow
+    assert trader._usd_rate("USDC") == 1.0 and trader._usd_rate("USDG") == 1.0
+    started = time.time()
+    assert trader._usd_rate("WETH") is None              # nothing known yet, and no waiting for the fetch
+    assert time.time() - started < 1
+    with sqlite3.connect(trader.store.db_path) as c:     # the dashboard saved a rate when A bought
+        c.execute("CREATE TABLE IF NOT EXISTS usd_at_entry (key TEXT PRIMARY KEY, rate REAL, at INTEGER)")
+        c.execute("INSERT INTO usd_at_entry VALUES (?, 1900.0, ?)", (f"A:kongz:{t0}", t0))
+    trader._saved_cache = (({}, {}), 0.0)
+    assert trader._usd_rate("ETH") == 1900.0
+    release.set()
+    for _ in range(50):
+        if trader._live_rates:
+            break
+        time.sleep(0.05)
+    assert trader._usd_rate("ETH") == 2100.0 and calls == [1]

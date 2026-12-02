@@ -29,6 +29,7 @@ LANE_SEP = "~"
 # How a collection got onto Buy List 2 / why it left (shown on the page)
 STATE_PROVEN, STATE_TRIAL, STATE_LEFT = "proven", "trial", "left"
 REMOVED_BY_YOU = "Removed by you"  # never comes back on its own
+DOLLAR_COINS = {"USDG"}  # dollar coins Buy List 2 counts as $1 beyond the dashboard's own stablecoin list
 
 
 def lane_key(collection: str, n: int) -> str:

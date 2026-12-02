@@ -25,6 +25,8 @@ It reuses the same market reads where it watches the same collections, and an er
 """
 import json
 import math
+import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -35,9 +37,9 @@ from ..models.collection import SaleEvent
 from ..providers.opensea.client import OpenSeaNetworkError
 from ..trade_model.calculator import extract_fees_from_collection
 from ..utils.logging import setup_logger
-from ..utils.prices import STABLECOINS, PriceBook, canonical, prices_from_payment_tokens
+from ..utils.prices import COINGECKO_IDS, STABLECOINS, canonical, fetch_coingecko, prices_from_payment_tokens
 from .store import ACTIVE_STATUSES, EXIT_FIELDS, MAX_CHECK_GAP_SECONDS, SALE_KINDS, SimStore
-from .strategy_c import (REMOVED_BY_YOU, STATE_LEFT, STATE_PROVEN, STATE_TRIAL, CListStore, allowed_items, collection_of, in_range,
+from .strategy_c import (DOLLAR_COINS, REMOVED_BY_YOU, STATE_LEFT, STATE_PROVEN, STATE_TRIAL, CListStore, allowed_items, collection_of, in_range,
                          lane_key, lane_no, min_item_usd, reference_price, same_coin)
 
 logger = setup_logger("simulation")
@@ -374,7 +376,10 @@ class PaperTrader:
         self._store_c: Optional[SimStore] = None
         self._clist: Optional[CListStore] = None
         self._rates: Dict[str, Tuple[float, float]] = {}  # coin -> (dollars, when), from OpenSea's collection data
-        self._price_book: Optional[PriceBook] = None
+        self._rate_fetcher = fetch_coingecko  # public coin prices, only ever called from a background thread
+        self._live_rates: Dict[str, float] = {}
+        self._live_at, self._live_busy = 0.0, False
+        self._saved_cache: Tuple[Tuple[Dict[str, float], Dict[str, float]], float] = (({}, {}), 0.0)
         self._c_orders: Dict[str, Dict[str, Any]] = {}  # strategy C's own order look-ups (never shared with A/B)
         self.usd = self._usd_rate  # coin -> dollar rate or None (tests replace it)
 
@@ -1221,34 +1226,72 @@ class PaperTrader:
             self._rates[coin] = (usd, now)
 
     def _usd_rate(self, currency: Optional[str]) -> Optional[float]:
-        """A coin's dollar price: OpenSea's from the last few hours, else the dashboard's price book."""
+        """
+        A coin's dollar price for strategy C, without ever holding up the bot loop: OpenSea's own price from the
+        last few hours, else the public price fetched in the background, else the last dollar rate the dashboard
+        saved for a strategy A trade in that coin.
+        """
         coin = canonical(currency)
         if not coin:
             return None
-        if coin in STABLECOINS:
+        if coin in STABLECOINS or coin in DOLLAR_COINS:
             return 1.0
         got = self._rates.get(coin)
         if got and time.time() - got[1] < 6 * 3600:
             return got[0]
-        row = self._book_prices().get(coin)
-        usd = row.get("usd") if isinstance(row, dict) else None
+        usd = self._book_prices().get(coin)
         if isinstance(usd, (int, float)) and usd > 0:
             return float(usd)
-        return got[0] if got else None
+        if got:
+            return got[0]
+        return self._saved_rates()[1].get(coin)
 
-    def _book_prices(self) -> Dict[str, Any]:
-        """The price book's prices, read at most every 10 minutes (a slow or failing look-up never holds up A)."""
-        cached, at = getattr(self, "_book_cache", ({}, 0.0))
+    def _book_prices(self) -> Dict[str, float]:
+        """
+        {coin: dollars} from the public price list. Never waits: when the prices are over 10 minutes old a
+        background thread fetches new ones and this returns what it has (nothing, right after a restart).
+        """
+        if time.time() - self._live_at >= 600 and not self._live_busy:
+            self._live_busy = True
+            self._live_at = time.time()  # also spaces out retries after a failure
+
+            def work():
+                try:
+                    got = self._rate_fetcher(COINGECKO_IDS.keys()) or {}
+                    if got:
+                        self._live_rates = dict(got)
+                except Exception:
+                    pass
+                finally:
+                    self._live_busy = False
+            threading.Thread(target=work, name="c-coin-prices", daemon=True).start()
+        return self._live_rates
+
+    def _saved_rates(self) -> Tuple[Dict[str, float], Dict[str, float]]:
+        """
+        Dollar rates the dashboard saved when strategy A bought (usd_at_entry), read at most every 10 minutes:
+        ({trade key: rate}, {coin: the most recent of those rates}). A database read only.
+        """
+        cached, at = self._saved_cache
         if time.time() - at < 600:
             return cached
+        by_key: Dict[str, float] = {}
+        by_coin: Dict[str, Tuple[int, float]] = {}
         try:
-            if self._price_book is None:
-                # saved OpenSea prices only: no CoinGecko call from the bot loop
-                self._price_book = PriceBook(self.state_store, fetcher=lambda symbols: {})
-            cached = self._price_book.prices() or {}
-        except Exception:
-            cached = cached or {}
-        self._book_cache = (cached, time.time())
+            coin_of = {q["slug"]: canonical(q.get("currency")) for q in self.store.get_positions(include_removed=True)}
+            with sqlite3.connect(self.store.db_path) as conn:
+                rows = conn.execute("SELECT key, rate, at FROM usd_at_entry WHERE key LIKE 'A:%'").fetchall()
+            for key, rate, when in rows:
+                if not rate or rate <= 0:
+                    continue
+                by_key[key] = rate
+                coin = coin_of.get(key[2:].rsplit(":", 1)[0])
+                if coin and (when or 0) >= by_coin.get(coin, (-1, 0.0))[0]:
+                    by_coin[coin] = (when or 0, rate)
+        except Exception:  # no such table yet, or the database is busy: no saved rates this time
+            pass
+        cached = (by_key, {c: r for c, (_, r) in by_coin.items()})
+        self._saved_cache = (cached, time.time())
         return cached
 
     def _c_market_rows(self, coll: str, sales: List[SaleEvent], cur: str, groups) -> List[tuple]:
@@ -1403,12 +1446,13 @@ class PaperTrader:
         best: Dict[str, float] = {}
         usd_of_item: Dict[str, float] = {}
         unpriced = 0
+        saved = self._saved_rates()[0] if self.usd == self._usd_rate else {}
         for t in self.store.get_trades(limit=100000):
             if t.get("how") != "sold" or (t.get("net") or 0) <= 0:
                 continue
             if (t.get("exit_at") or 0) - (t.get("entry_at") or 0) > cfg.fast_sale_days * 86400:
                 continue
-            rate = self.usd(t.get("currency"))
+            rate = saved.get(f"A:{t['slug']}:{int(t.get('entry_at') or 0)}") or self.usd(t.get("currency"))
             if not rate:
                 unpriced += 1
                 continue
