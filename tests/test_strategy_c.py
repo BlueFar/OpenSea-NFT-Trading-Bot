@@ -437,3 +437,22 @@ def test_first_list_keeps_your_own_changes(tmp_path):
     trader.clist.set_state("kongz", STATE_LEFT, "Removed by you", t0)
     trader.tick(now=t0 + 900)
     assert trader.clist.get("kongz")["state"] == STATE_LEFT
+
+
+def test_first_list_waits_for_dollar_prices(tmp_path):
+    m = FakeMarket()
+    trader, _ = _trader(tmp_path, m)
+    t0 = int(time.time()) - 20000
+    trader.tick(now=t0)
+    m.sale(t0 + 100, 0.0596)
+    trader.tick(now=t0 + 300)
+    m.sale(t0 + 400, 0.11)
+    trader.tick(now=t0 + 600)
+    trader.config.simulation.strategy_c.enabled = True
+    trader.usd = lambda cur: None                        # just restarted: no coin prices known yet
+    trader.seed(t0 + 900)
+    assert trader.clist.items() == [] and trader.clist.meta("seeded") is None
+    trader.usd = lambda cur: ETH_USD                     # prices learnt at the next check
+    trader.seed(t0 + 1200)
+    assert [i["slug"] for i in trader.clist.items()] == ["kongz"]
+    assert trader.clist.meta("seeded") == str(t0 + 900)

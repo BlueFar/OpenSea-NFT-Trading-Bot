@@ -1326,8 +1326,13 @@ class PaperTrader:
         """
         cfg, clist, store = self.sim.strategy_c, self.clist, self.store_c
         if clist.meta("seeded") is None:
-            self._c_first_list(now)
-            clist.set_meta("seeded", str(now))
+            # Dollar prices are learnt as collections are checked, so right after a restart some coins have none
+            # yet: try again at the next check (collections already on the list are skipped), for up to 2 days.
+            first = int(clist.meta("first_try") or now)
+            if clist.meta("first_try") is None:
+                clist.set_meta("first_try", str(now))
+            if self._c_first_list(now) == 0 or now - first >= 2 * 86400:
+                clist.set_meta("seeded", str(first))
         members = {m["slug"]: m for m in clist.items()}
         active = [m for m in members.values() if m["state"] != STATE_LEFT]
         c_trades = store.get_trades(limit=100000)
@@ -1388,19 +1393,26 @@ class PaperTrader:
                 elif q.get("leaving"):
                     store.set_fields(key, leaving=0, event=("start", "Back on Buy List 2: it bids again after this sale."))
 
-    def _c_first_list(self, now: int) -> None:
-        """Buy List 2 to start with: strategy A's quick profits on items of the right size, best first."""
+    def _c_first_list(self, now: int) -> int:
+        """
+        Buy List 2 to start with: strategy A's quick profits on items of the right size, best first.
+        Returns how many of those sales had no dollar price yet (0 = the list is complete).
+        """
         cfg = self.sim.strategy_c
         a_pos = {q["slug"]: q for q in self.store.get_positions(include_removed=True)}
         best: Dict[str, float] = {}
         usd_of_item: Dict[str, float] = {}
+        unpriced = 0
         for t in self.store.get_trades(limit=100000):
             if t.get("how") != "sold" or (t.get("net") or 0) <= 0:
                 continue
             if (t.get("exit_at") or 0) - (t.get("entry_at") or 0) > cfg.fast_sale_days * 86400:
                 continue
             rate = self.usd(t.get("currency"))
-            usd = t["entry_price"] * rate if rate and t.get("entry_price") else None
+            if not rate:
+                unpriced += 1
+                continue
+            usd = t["entry_price"] * rate if t.get("entry_price") else None
             chain = (a_pos.get(t["slug"]) or {}).get("chain")
             if not in_range(usd, chain, cfg):
                 continue
@@ -1417,6 +1429,7 @@ class PaperTrader:
             self.clist.add(slug, STATE_PROVEN, "Made a quick profit in strategy A at this size", now,
                            (a_pos.get(slug) or {}).get("chain"), usd_of_item.get(slug))
             self.store_c.log(slug, "added", "On Buy List 2: strategy A made a quick profit here at this size.")
+        return unpriced
 
     def _c_leave_reason(self, m: Dict[str, Any], trades: List[Dict[str, Any]], mine: List[Dict[str, Any]],
                         rule: Optional[str], now: int) -> Optional[str]:
