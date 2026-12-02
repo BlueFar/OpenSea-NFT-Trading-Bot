@@ -44,7 +44,8 @@
     var r = it.reference;
     if (!r || !isNum(r.price)) return "";
     return r.basis === "sales" ? "Spread measured against real sales: " + price(r.price, it.currency) + " (median of " + r.sales + ")" :
-      "Spread measured against the floor (" + (r.sales ? r.sales + " recent sales near it, not under it" : "too few recent sales yet") + ")";
+      "Spread measured against the floor (" + (isNum(r.median) ? r.sales + " recent sales, median not under the floor" :
+        (r.sales ? "only " + r.sales + " recent sales, too few yet" : "too few recent sales yet")) + ")";
   }
 
   function renderList(items) {

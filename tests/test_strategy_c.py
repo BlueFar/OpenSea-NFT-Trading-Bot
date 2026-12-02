@@ -337,7 +337,8 @@ def test_a_and_b_results_are_identical_with_c_on(tmp_path):
         for name, st in (("A", trader.store), ("B", trader.store_b)):
             pos = [{k: v for k, v in p.items() if k not in ("updated_at", "created_at")} for p in st.get_positions()]
             trades = [{k: v for k, v in t.items() if k != "id"} for t in st.get_trades()]
-            events = [(e["ts"], e["kind"], e["message"]) for e in st.get_events(1000)]
+            events = [(None if e["kind"] == "added" else e["ts"], e["kind"], e["message"])  # "added" uses the wall clock
+                      for e in st.get_events(1000)]
             out[name] = (pos, trades, events)
         return out, trader
 
@@ -378,3 +379,61 @@ def test_c_being_due_does_not_check_a_early(tmp_path):
     trader.tick(now=t0 + 120, only_due=True)
     assert trader.store.get_position("kongz")["last_tick_at"] == a_last
     assert trader.store_c.get_position("kongz")["last_tick_at"] == t0 + 120
+
+
+def test_c_order_look_ups_never_reach_the_shared_cache(tmp_path):
+    m = FakeMarket()
+    trader, state = _c_trader(tmp_path, m)
+    _on_list(trader)
+    t0 = int(time.time()) - 20000
+    trader.tick(now=t0)
+    m.sale(t0 + 100, 0.0590, order_hash="0xnot-yet")    # OpenSea can't read the order yet
+    trader.tick(now=t0 + 300)
+    assert trader.state_store.get_sale_orders(["0xnot-yet"]) == {}
+    m.orders["0xc"] = {"kind": "offer", "offer_type": "collection"}
+    m.sale(t0 + 400, 0.0595, order_hash="0xc")
+    trader.tick(now=t0 + 600)
+    assert trader.state_store.get_sale_orders(["0xc"]) == {}  # C keeps its answers to itself
+
+
+def test_a_rejoined_collection_starts_with_a_clean_record(tmp_path):
+    m = FakeMarket()
+    trader, _ = _c_trader(tmp_path, m)
+    now = int(time.time())
+    with sqlite3.connect(trader.store_c.db_path) as c:  # two losing rounds from an earlier stint
+        for i in range(2):
+            c.execute("INSERT INTO simc_trades (slug, round, currency, entry_price, entry_at, exit_price, exit_at, "
+                      "net, how) VALUES ('kongz', ?, 'ETH', 0.06, ?, 0.05, ?, -0.01, 'stoploss')",
+                      (i + 1, now - 900 + i * 100, now - 850 + i * 100))
+    _on_list(trader, now=now)                            # added back after them
+    trader.seed(now + 60)
+    assert trader.clist.get("kongz")["state"] == STATE_PROVEN
+
+
+def test_a_trial_with_a_profitable_round_passes_even_if_noticed_late(tmp_path):
+    m = FakeMarket()
+    trader, _ = _c_trader(tmp_path, m)
+    now = int(time.time())
+    _on_list(trader, state=STATE_TRIAL, now=now)
+    with sqlite3.connect(trader.store_c.db_path) as c:
+        c.execute("INSERT INTO simc_trades (slug, round, currency, entry_price, entry_at, exit_price, exit_at, "
+                  "net, how) VALUES ('kongz', 1, 'ETH', 0.06, ?, 0.1, ?, 0.03, 'sold')", (now, now + 100))
+    trader.seed(now + 15 * 86400)
+    assert trader.clist.get("kongz")["state"] == STATE_PROVEN
+
+
+def test_first_list_keeps_your_own_changes(tmp_path):
+    m = FakeMarket()
+    trader, _ = _trader(tmp_path, m)
+    t0 = int(time.time()) - 20000
+    trader.tick(now=t0)
+    m.sale(t0 + 100, 0.0596)
+    trader.tick(now=t0 + 300)
+    m.sale(t0 + 400, 0.11)
+    trader.tick(now=t0 + 600)
+    trader.config.simulation.strategy_c.enabled = True
+    trader.usd = lambda cur: ETH_USD
+    trader.clist.add("kongz", STATE_LEFT, "x", t0)
+    trader.clist.set_state("kongz", STATE_LEFT, "Removed by you", t0)
+    trader.tick(now=t0 + 900)
+    assert trader.clist.get("kongz")["state"] == STATE_LEFT

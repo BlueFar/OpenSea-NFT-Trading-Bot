@@ -375,6 +375,7 @@ class PaperTrader:
         self._clist: Optional[CListStore] = None
         self._rates: Dict[str, Tuple[float, float]] = {}  # coin -> (dollars, when), from OpenSea's collection data
         self._price_book: Optional[PriceBook] = None
+        self._c_orders: Dict[str, Dict[str, Any]] = {}  # strategy C's own order look-ups (never shared with A/B)
         self.usd = self._usd_rate  # coin -> dollar rate or None (tests replace it)
 
     @property
@@ -682,15 +683,18 @@ class PaperTrader:
         keep.update(checked_on=r.get("date_str"), passed=bool(r.get("is_pass")), rule=r.get("reject_filter"))
         return json.dumps(keep, default=str)
 
-    def _order(self, ev: SaleEvent, budget: List[int]) -> Tuple[Optional[str], Optional[str]]:
+    def _order(self, ev: SaleEvent, budget: List[int], own: Optional[Dict[str, Dict[str, Any]]] = None
+               ) -> Tuple[Optional[str], Optional[str]]:
         """
         (kind, offer_type) from OpenSea's order for the sale, saved answers first. kind is "offer", "listing",
         None (OpenSea can't say) or "pending" (no look-ups left this check: judge the sale at the next one).
+        own: strategy C's private answers. C reads the shared saved answers but never writes them, so A and B
+        see exactly what they would without C; C keeps what it looks up (and never caches "can't say").
         """
         h = ev.order_hash
         if not h:
             return None, None
-        cached = self.state_store.get_sale_orders([h]).get(h)
+        cached = self.state_store.get_sale_orders([h]).get(h) or (own.get(h) if own is not None else None)
         if cached:
             return (cached["kind"], cached.get("offer_type")) if cached.get("kind") in ("offer", "listing") else (None, None)
         get_order = getattr(self.provider, "get_order_info", None)
@@ -702,7 +706,12 @@ class PaperTrader:
         info = get_order(ev.chain, ev.protocol_address, h)
         info = info if isinstance(info, dict) else {}
         kind, offer_type = info.get("kind") or "unknown", info.get("offer_type")
-        self.state_store.set_sale_order(h, kind, offer_type)
+        if own is None:
+            self.state_store.set_sale_order(h, kind, offer_type)
+        elif kind in ("offer", "listing"):
+            if len(own) > 20000:
+                own.clear()
+            own[h] = {"kind": kind, "offer_type": offer_type}
         return (kind, offer_type) if kind in ("offer", "listing") else (None, None)
 
     def _step(self, book: Book, pos: Dict[str, Any], now: int, market: MarketView) -> None:
@@ -1057,7 +1066,7 @@ class PaperTrader:
         top = t.get("competitor_top")
         if top is not None and top >= bid:
             return "ignored"  # someone else's offer was the best: theirs was taken, not ours
-        kind, offer_type = self._order(ev, budget)
+        kind, offer_type = self._order(ev, budget, own=self._c_orders)
         if kind == "pending":
             return "pending"
         if kind == "offer" and offer_type in ("collection", None):
@@ -1234,7 +1243,8 @@ class PaperTrader:
             return cached
         try:
             if self._price_book is None:
-                self._price_book = PriceBook(self.state_store)
+                # saved OpenSea prices only: no CoinGecko call from the bot loop
+                self._price_book = PriceBook(self.state_store, fetcher=lambda symbols: {})
             cached = self._price_book.prices() or {}
         except Exception:
             cached = cached or {}
@@ -1396,7 +1406,14 @@ class PaperTrader:
                 continue
             best[t["slug"]] = best.get(t["slug"], 0.0) + t["net"] * rate
             usd_of_item[t["slug"]] = usd
-        for slug in sorted(best, key=lambda k: -best[k])[:cfg.max_collections]:
+        existing = {m["slug"]: m for m in self.clist.items()}
+        room = cfg.max_collections - sum(1 for m in existing.values() if m["state"] != STATE_LEFT)
+        for slug in sorted(best, key=lambda k: -best[k]):
+            if room <= 0:
+                break
+            if slug in existing:  # added or removed by you before the first check: yours wins
+                continue
+            room -= 1
             self.clist.add(slug, STATE_PROVEN, "Made a quick profit in strategy A at this size", now,
                            (a_pos.get(slug) or {}).get("chain"), usd_of_item.get(slug))
             self.store_c.log(slug, "added", "On Buy List 2: strategy A made a quick profit here at this size.")
@@ -1407,12 +1424,14 @@ class PaperTrader:
         slug = m["slug"]
         if rule == "verification":
             return "Lost its verified (blue tick) status"
-        sold = [t for t in sorted(trades, key=lambda t: t.get("exit_at") or 0) if t.get("how") in SALE_KINDS]
+        since_add = m.get("added_at") or 0
+        sold = [t for t in sorted(trades, key=lambda t: t.get("exit_at") or 0)
+                if t.get("how") in SALE_KINDS and (t.get("exit_at") or 0) >= since_add]
         last = sold[-cfg.losing_rounds:]
         if len(last) == cfg.losing_rounds and all((t.get("net") or 0) < 0 for t in last):
             return f"{cfg.losing_rounds} losing rounds in a row"
         # Floor far under its 7-day high (from strategy C's own checks of the first item)
-        ticks = self.store_c.get_ticks(slug, since_ts=int(now - 7 * 86400))
+        ticks = self.store_c.get_ticks(slug, since_ts=int(max(now - 7 * 86400, since_add)))
         floors = [t["floor"] for t in ticks if t.get("floor")]
         if len(floors) >= 2 and floors[-1] <= max(floors) * (1 - cfg.floor_drop_pct / 100.0):
             return f"Floor fell {cfg.floor_drop_pct:g}% or more from its 7-day high"
@@ -1420,7 +1439,8 @@ class PaperTrader:
         if not holding:
             fills = [t.get("entry_at") or 0 for t in trades] + [q.get("entry_at") or 0 for q in mine]
             since = max([m.get("added_at") or 0] + fills)
-            if m["state"] == STATE_TRIAL and now - (m.get("trial_started_at") or m.get("added_at") or now) >= \
+            won = any((t.get("net") or 0) > 0 for t in sold)
+            if m["state"] == STATE_TRIAL and not won and now - (m.get("trial_started_at") or m.get("added_at") or now) >= \
                     cfg.trial_days * 86400:
                 return f"Trial over: no profitable round in {cfg.trial_days:g} days"
             if now - since >= cfg.idle_days * 86400:

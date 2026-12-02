@@ -1220,6 +1220,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             ref = reference_price(floor, sales, cur or "", same_coin, ccfg, max_pct) if cur else None
             weeks = max(1.0, (now - (m.get("added_at") or now)) / (7 * 86400.0))
             profit = sum(t["net_usd"] for t in mt)
+            stint = sum(t["net_usd"] for t in mt if (t.get("entry_at") or 0) >= (m.get("added_at") or 0))
             items.append({
                 **m, "name": names.get(coll, coll), "image": images.get(coll), "chain": first.get("chain") or m.get("chain"),
                 "currency": cur, "floor": floor, "floor_usd": floor * rn if floor and rn else None,
@@ -1231,7 +1232,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                            "stop_loss_at": p.get("stop_loss_at")}
                           for p in mine if p["status"] != "removed"],
                 "rounds": len(mt), "wins": sum(1 for t in mt if t["net_usd"] > 0), "profit_usd": profit,
-                "per_week_usd": profit / weeks if m["state"] != STATE_LEFT else None,
+                "per_week_usd": stint / weeks if m["state"] != STATE_LEFT else None,
             })
         items.sort(key=lambda i: (i["state"] == STATE_LEFT, -(i["profit_usd"] or 0), i.get("added_at") or 0))
 
@@ -1284,6 +1285,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "That collection is already on Buy List 2."}, status=409)
             return
         if self._sim_store().get_position(slug) is None and not self._collection_exists(slug):
+            return
+        if len(clist.active()) >= self._sim_config().simulation.strategy_c.max_collections:
+            self._send_json({"error": "Buy List 2 is full. Remove a collection first."}, status=409)
             return
         clist.add(slug, STATE_PROVEN, "Added by you", now)
         self._send_json({"success": True})
