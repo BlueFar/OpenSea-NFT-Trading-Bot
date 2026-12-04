@@ -58,16 +58,21 @@
     function row(it) {
       var st = STATE[it.state] || [it.state, "neutral"];
       var laneHtml = (it.lanes || []).map(function (l) { return '<div class="sub">' + lane(l, it.currency) + "</div>"; }).join("");
+      var lanes = it.lanes || [];
+      var offers = lanes.filter(function (l) { return l.status === "bidding" && isNum(l.bid); }).length;
+      var owned = lanes.filter(function (l) { return l.status === "holding"; }).length;
       var why = it.state === "left" ? "Left " + esc(N.fmtDay(it.left_at)) + ": " + esc(it.left_why || "") : esc(it.why || "");
       return "<tr><td>" + osLink(it.slug, it.name) + ' <span class="pill ' + st[1] + '">' + esc(st[0]) + "</span>" +
         '<div class="sub">' + why + (it.chain ? " · " + esc(N.chainName ? N.chainName(it.chain) : it.chain) : "") + "</div>" +
         (it.state !== "left" ? laneHtml + (refText(it) ? '<div class="sub">' + refText(it) + "</div>" : "") : "") + "</td>" +
+        '<td data-l="Offers"' + (offers ? "" : ' class="sub"') + ">" + offers + "</td>" +
+        '<td data-l="Owned"' + (owned ? "" : ' class="sub"') + ">" + owned + "</td>" +
         '<td data-l="Rounds">' + it.rounds + (it.rounds ? ' <span class="sub">(' + it.wins + " won)</span>" : "") + "</td>" +
         '<td data-l="Profit" class="' + cls(it.profit_usd) + '">' + signedUsd(it.profit_usd) + "</td>" +
         '<td data-l="Per week" class="' + cls(it.per_week_usd) + '">' + (isNum(it.per_week_usd) ? signedUsd(it.per_week_usd) : "–") + "</td>" +
         "<td>" + (it.state !== "left" ? '<button class="btn ghost" type="button" data-b2-remove="' + esc(it.slug) + '">Remove</button>' : "") + "</td></tr>";
     }
-    $("b2List").innerHTML = '<div class="tbl-scroll"><table class="tbl sim-trades"><thead><tr><th>Collection</th><th>Rounds</th><th>Profit</th><th>Per week</th><th></th></tr></thead><tbody>' +
+    $("b2List").innerHTML = '<div class="tbl-scroll"><table class="tbl sim-trades"><thead><tr><th>Collection</th><th title="Open offers on this collection right now">Offers</th><th title="Items bought and waiting to sell">Owned</th><th title="Items bought and sold">Rounds</th><th>Profit</th><th>Per week</th><th></th></tr></thead><tbody>' +
       on.map(row).join("") + left.map(row).join("") + "</tbody></table></div>";
   }
 
